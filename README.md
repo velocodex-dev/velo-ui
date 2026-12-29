@@ -3,6 +3,11 @@
 Immediate-mode UI for Velocodex, in pure Velo. Declare a frame with
 text, buttons and toggles; a native host presents it in one call.
 
+![velo-ui showcase](assets/showcase.gif)
+
+*The D3D12 showcase: counter, form, list, toggles and chart in one
+frame. [Poster](assets/showcase.png) · [MP4](assets/showcase.mp4)*
+
 ## Requirements
 
 Velocodex **0.3.0 Alpha or newer**.

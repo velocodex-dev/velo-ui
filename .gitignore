@@ -1,0 +1,4 @@
+.velo/
+velo.lock
+*.exe
+*.ppm
