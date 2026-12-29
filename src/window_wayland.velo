@@ -21,6 +21,13 @@
 // parsed and each key event also carries its keysym and UTF-8
 // text (wl_event_keysym / wl_event_text), otherwise both stay
 // empty and the raw code is all the app gets.
+//
+// The Vulkan backend is imported here: velo-gpu is a dependency of
+// this package, so importing this host also brings the backend
+// (vk_open_wayland, vk_swapchain_*) into scope.
+
+import "pkg:velo-gpu/vulkan_swapchain"
+//
 
 struct WlWindow:
     display: Int

@@ -9,6 +9,15 @@
 // so frames are testable headless on every target, wasm included.
 // Window and GPU hosts live in this package behind the lane
 // contract, never in the compiler.
+//
+// velo-gpu is a dependency of this package and its contract core is
+// imported here, so `import "pkg:velo-ui/ui"` also brings the GPU
+// contract (sim backend, handles, layout) into scope — no separate
+// `velocodex add velo-gpu` needed. The window/text host modules
+// import their platform backend (Vulkan on Linux, D3D12 on Windows)
+// the same way.
+
+import "pkg:velo-gpu/gpu"
 
 // ---- host capability bits (gated features degrade cleanly) ----
 const CAP_TRIS = 1

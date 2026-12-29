@@ -25,6 +25,12 @@ or in your project's `velo.toml`:
 velo-ui = "github:velocodex-dev/velo-ui"
 ```
 
+`velo-gpu` comes with it: it is a dependency of this package, so it
+is installed and pinned alongside with no separate
+`velocodex add velo-gpu`. The GPU contract is in scope from
+`pkg:velo-ui/ui`, and each window/text host imports its platform
+backend (Vulkan on Linux, D3D12 on Windows) for you.
+
 ## Quick start
 
 ```velo
@@ -43,8 +49,10 @@ println(frame_summary(u.frame))
 
 `ui_button` returns true on the frame it is clicked, so state lives
 in your code and every frame is declared fresh. A host presents the
-finished frame with `frame_instances(u.frame)`; pair it with
-`velo-gpu` for Vulkan on Linux and D3D12 on Windows.
+finished frame with `frame_instances(u.frame)` through the bundled
+`velo-gpu` backend: Vulkan on Linux, D3D12 on Windows. The GPU
+contract core is imported by `pkg:velo-ui/ui` itself, so its types
+and the sim backend are already in scope.
 
 ## Modules
 
@@ -56,6 +64,7 @@ finished frame with `frame_instances(u.frame)`; pair it with
 | `pkg:velo-ui/glyph_atlas` | glyph cache and text lane for GPU hosts |
 | `pkg:velo-ui/window_linux` | X11 window host |
 | `pkg:velo-ui/window_wayland` | Wayland window host with pointer, keyboard and touch input |
+| `pkg:velo-ui/window_win` | Windows window host (D3D12 swapchain, input) |
 
 ## pkg:velo-ui/ui
 
@@ -112,6 +121,16 @@ reports clicks back for `ui_inject_click`.
 - `x11_open`, `x11_present`, `x11_poll`, `x11_close`.
 - Without a display it fails cleanly instead of crashing.
 
+## pkg:velo-ui/window_win
+
+The Windows window: a D3D12 swapchain that presents the frame lanes
+and reports clicks and keys back. Importing it brings the D3D12
+backend into scope; off Windows it fails cleanly.
+
+- `d3d12_swapchain_open(w, h, title)`, `d3d12_present_quads`,
+  `d3d12_present_quads_glyphs`, `d3d12_poll_input`,
+  `d3d12_swapchain_close`.
+
 ## pkg:velo-ui/window_wayland
 
 A Wayland window for the `velo-gpu` swapchain, with pointer,
@@ -125,7 +144,8 @@ keyboard and touch input.
 ## Scope
 
 - The engine declares frames; presentation belongs to a native host
-  (Vulkan on Linux, D3D12 on Windows, via `velo-gpu`).
+  (Vulkan on Linux, D3D12 on Windows, via the bundled `velo-gpu`
+  dependency).
 - Pure Velo throughout: no JavaScript, no C shim, no extra toolchain.
 - More controls (field, slider, dialog) are planned; the frame
   format hosts present does not change when they land.

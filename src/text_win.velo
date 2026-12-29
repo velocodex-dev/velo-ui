@@ -10,6 +10,10 @@
 
 import "glyph_atlas.velo"
 import "std:math"
+// The D3D12 backend is imported here: velo-gpu is a dependency of
+// this package, so importing the Windows text host also brings the
+// backend (d3d12_swapchain_open, d3d12_present_*) into scope.
+import "pkg:velo-gpu/d3d12"
 
 struct WinText:
     ok: Bool

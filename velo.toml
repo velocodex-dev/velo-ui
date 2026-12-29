@@ -6,3 +6,6 @@ entry = "src/ui.velo"
 description = "Immediate-mode UI for Velocodex, in pure Velo."
 license = "MIT OR Apache-2.0"
 velocodex = ">=0.3.0"
+
+[dependencies]
+velo-gpu = "github:velocodex-dev/velo-gpu"

@@ -9,6 +9,14 @@
 // in the engine/app, the host only reports raw input).
 //
 // Fail-closed: no DISPLAY / no libX11 -> display == 0, never a panic.
+//
+// The Vulkan backend is imported here: velo-gpu is a dependency of
+// this package, so importing this host also brings the backend
+// (vk_open, vk_draw_quads, vk_swapchain_*) into scope.
+
+import "pkg:velo-gpu/vulkan_swapchain"
+import "pkg:velo-gpu/vulkan_glyph"
+//
 
 struct XWindow:
     lib: Int
