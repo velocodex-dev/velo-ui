@@ -1,0 +1,109 @@
+// Glyph atlas proof: shelf packing, cache, eviction, and the
+// shaped-text -> glyph lane path a GPU host draws. Headless.
+// Run from the package directory:
+//   velocodex run tests/test_glyph_atlas.velo
+import "../src/text_host"
+
+var passed = 0
+
+dfn check(cond: Bool, msg: Str) -> Unit:
+    if not cond:
+        panic("FAIL: " + msg)
+    passed = passed + 1
+
+// ---- pure packing: slots land apart, alpha is copied verbatim ----
+var atlas = atlas_new(64, 64)
+var block = make_array(100, 200)
+var slot_a = atlas_insert(atlas, 65, 16, 10, 10, 1, 9, block, 10)
+var slot_b = atlas_insert(atlas, 66, 16, 10, 10, 1, 9, block, 10)
+check(slot_a == 0 and slot_b == 1, "slots sequential")
+check(atlas.slot_x[slot_b] >= atlas.slot_x[slot_a] + 12, "gutter between glyphs")
+check(atlas_alpha_at(atlas, atlas.slot_x[slot_a], atlas.slot_y[slot_a]) == 200, "alpha copied")
+check(atlas_alpha_at(atlas, atlas.slot_x[slot_a] - 1, atlas.slot_y[slot_a]) == 0, "gutter stays empty")
+check(atlas_ink_texels(atlas) == 200, "ink texels counted")
+check(atlas.dirty, "insert marks dirty")
+
+// cache: same (glyph, size) hits, other size misses
+check(atlas_lookup(atlas, 65, 16) == slot_a, "cache hit")
+check(atlas_lookup(atlas, 65, 32) < 0, "size is part of the key")
+check(atlas.hits == 1 and atlas.misses == 1, "hit/miss counted")
+
+// inkless glyph caches an empty slot and emits no instance
+var lane = glyph_lane_new()
+var space_slot = atlas_insert(atlas, 3, 16, 0, 0, 0, 0, make_array(0, 0), 0)
+check(not glyph_lane_push(lane, atlas, space_slot, 0.0, 20.0, 0.0, 0.0, color_rgb(0, 0, 0)), "space emits no instance")
+check(glyph_lane_push(lane, atlas, slot_a, 10.0, 30.0, 0.5, 0.0, color_rgb(20, 24, 40)), "glyph emits instance")
+check(glyph_lane_count(lane) == 1, "one instance")
+check(lane.x[0] == 11.5 and lane.y[0] == 21.0, "instance dest from bearings")
+check(lane.u0[0] > 0.0 and lane.u1[0] > lane.u0[0] and lane.u1[0] <= 1.0, "uv inside atlas")
+
+// oversize glyph is refused, not clipped
+check(atlas_insert(atlas, 999, 16, 100, 10, 0, 0, make_array(1000, 255), 100) < 0, "oversize refused")
+
+// overflow resets the whole atlas and bumps the generation
+var tiny = atlas_new(32, 32)
+var gen0 = tiny.generation
+var i = 0
+while i < 40:
+    atlas_insert(tiny, 100 + i, 16, 10, 10, 0, 10, block, 10)
+    i = i + 1
+check(tiny.resets >= 1 and tiny.generation > gen0, "overflow resets + generation bumps")
+check(atlas_glyph_count(tiny) < 40, "evicted glyphs are gone")
+
+// ---- shaped text -> atlas + lane (HarfBuzz + FreeType) ----
+var host = text_host_open("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+if not host.ok:
+    host = text_host_open("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf")
+check(host.ok, "font opens")
+
+var gpu_atlas = atlas_new(512, 512)
+var gpu_lane = glyph_lane_new()
+var w = atlas_add_run(gpu_atlas, host, gpu_lane, 48.0, 40.0, 28, "Count: 2", color_rgb(28, 36, 56))
+println("run width=" + str(w) + " instances=" + str(glyph_lane_count(gpu_lane)) + " " + atlas_summary(gpu_atlas))
+check(w > 80.0, "shaped width sane")
+check(glyph_lane_count(gpu_lane) == 7, "one instance per inked glyph (space skipped)")
+check(atlas_ink_texels(gpu_atlas) > 200, "atlas holds real coverage")
+var misses_after_first = gpu_atlas.misses
+var lane2 = glyph_lane_new()
+atlas_add_run(gpu_atlas, host, lane2, 48.0, 40.0, 28, "Count: 2", color_rgb(28, 36, 56))
+check(gpu_atlas.misses == misses_after_first, "second run is all cache hits")
+check(glyph_lane_count(lane2) == glyph_lane_count(gpu_lane), "cached lane identical count")
+check(lane2.x[0] == gpu_lane.x[0] and lane2.u0[0] == gpu_lane.u0[0], "cached lane identical placement")
+
+// a digit change only rasterizes the new glyph
+var lane3 = glyph_lane_new()
+atlas_add_run(gpu_atlas, host, lane3, 48.0, 40.0, 28, "Count: 3", color_rgb(28, 36, 56))
+check(gpu_atlas.misses == misses_after_first + 1, "new digit is one miss")
+
+// frame lanes: every text run of a ui frame becomes glyph instances
+var u = ui_new(320.0)
+ui_begin_frame(u, 320.0)
+ui_text(u, "Count: 2", 20.0)
+ui_row_begin(u, 8.0)
+var clicked = ui_button(u, ui_key(0, "inc"), "+1")
+ui_row_end(u)
+var frame_lane = glyph_lane_new()
+var runs = atlas_add_frame(gpu_atlas, host, u.frame, frame_lane, color_rgb(28, 36, 56))
+println("frame runs=" + str(runs) + " instances=" + str(glyph_lane_count(frame_lane)))
+check(runs == 2, "both frame text runs in lane")
+check(glyph_lane_count(frame_lane) >= 9, "frame glyph instances present")
+
+// a frame whose working set cannot fit fails closed, lane cleared
+var small = atlas_new(32, 32)
+var small_lane = glyph_lane_new()
+var small_runs = atlas_add_frame(small, host, u.frame, small_lane, color_rgb(0, 0, 0))
+println("small atlas runs=" + str(small_runs) + " instances=" + str(glyph_lane_count(small_lane)) + " resets=" + str(small.resets))
+check(small_runs == 0, "working set larger than atlas fails closed")
+check(glyph_lane_count(small_lane) == 0, "failed frame lane cleared")
+
+// facade: glyph_lane_instances packs the exact 12-float lane,
+// atlas_version is the present token
+var ginst = glyph_lane_instances(frame_lane)
+check(len(ginst) == glyph_lane_count(frame_lane) * 12, "glyph lane packs 12 floats each")
+check(ginst[0] == frame_lane.x[0] and ginst[4] == frame_lane.u0[0], "glyph instance rect+uv exact")
+var v_before = atlas_version(gpu_atlas)
+check(v_before == gpu_atlas.generation * 1000000 + gpu_atlas.misses, "atlas_version formula")
+check(atlas_version(gpu_atlas) == v_before, "atlas_version stable without new glyphs")
+
+text_host_close(host)
+println("velo-ui glyph atlas PASS " + str(passed) + " checks")

@@ -1,0 +1,58 @@
+import "../src/window_wayland"
+
+var passed = 0
+
+dfn check(cond: Bool, msg: Str) -> Unit:
+    if not cond:
+        panic("FAIL: " + msg)
+    passed = passed + 1
+
+// event kinds are distinct
+check(WL_EV_SEAT_CAPS != WL_EV_POINTER_ENTER, "kinds distinct caps/enter")
+check(WL_EV_POINTER_BUTTON != WL_EV_KEY, "kinds distinct button/key")
+check(WL_EV_MODIFIERS != WL_EV_KEY_LEAVE, "kinds distinct modifiers/leave")
+check(WL_SEAT_POINTER == 1 and WL_SEAT_KEYBOARD == 2 and WL_SEAT_TOUCH == 4, "seat capability bits")
+check(WL_BTN_LEFT == 272 and WL_PRESSED == 1 and WL_RELEASED == 0, "evdev button/state codes")
+check(WL_EV_TOUCH_DOWN != WL_EV_TOUCH_UP and WL_EV_TOUCH_MOTION != WL_EV_TOUCH_FRAME, "touch kinds distinct")
+check(WL_EV_TOUCH_CANCEL != WL_EV_TOUCH_SHAPE and WL_EV_TOUCH_ORIENTATION != WL_EV_KEY, "touch kinds distinct 2")
+check(WL_KEYSYM_ESCAPE == 65307 and WL_KEYSYM_RETURN == 65293 and WL_KEYSYM_SHIFT_L == 65505, "keysym constants")
+
+// keysym translation against a minimal keymap, no compositor:
+// evdev 16 = q, depressed mask 1 = Shift (mod index 0)
+var km = "xkb_keymap { xkb_keycodes \"t\" { minimum = 8; maximum = 255; <ESC> = 9; <AD01> = 24; <AC01> = 38; <LFSH> = 50; }; xkb_types \"t\" { type \"ONE_LEVEL\" { modifiers = none; level_name[Level1] = \"Base\"; }; type \"TWO_LEVEL\" { modifiers = Shift; map[Shift] = Level2; level_name[Level1] = \"Base\"; level_name[Level2] = \"Shift\"; }; }; xkb_compatibility \"t\" { interpret Shift_L+AnyOfOrNone(all) { action = SetMods(modifiers = Shift); }; }; xkb_symbols \"t\" { key <ESC> { [ Escape ] }; key <AD01> { type[Group1] = \"TWO_LEVEL\", symbols[Group1] = [ q, Q ] }; key <AC01> { type[Group1] = \"TWO_LEVEL\", symbols[Group1] = [ a, A ] }; key <LFSH> { [ Shift_L ] }; modifier_map Shift { Shift_L }; }; };"
+var (sym_q, text_q) = wl_translate_key(km, 16, 0)
+check(sym_q == 113 and text_q == "q", "keysym q")
+var (sym_big_q, text_big_q) = wl_translate_key(km, 16, 1)
+check(sym_big_q == 81 and text_big_q == "Q", "keysym shift+q")
+var (sym_esc, text_esc) = wl_translate_key(km, 1, 0)
+check(sym_esc == WL_KEYSYM_ESCAPE and text_esc == "", "keysym escape no text")
+var (sym_shift, text_shift) = wl_translate_key(km, 42, 0)
+check(sym_shift == WL_KEYSYM_SHIFT_L and text_shift == "", "keysym shift_l no text")
+var (sym_bad, text_bad) = wl_translate_key("not a keymap", 16, 0)
+check(sym_bad == 0 and text_bad == "", "bad keymap fail-closed")
+
+// fail-closed with no compositor: no panic, poll reports closed,
+// the event queue stays empty and clearable
+var w = wl_open(320, 200, "velo-ui wayland input test")
+if w.display == 0:
+    check(wl_poll(w) == 0 - 2, "poll closed without compositor")
+    check(wl_event_count(w) == 0, "no events without compositor")
+    wl_events_clear(w)
+    check(wl_event_count(w) == 0, "queue clearable")
+    check(wl_keysym_name(w, WL_KEYSYM_RETURN) == "Return", "keysym name return")
+    wl_close(w)
+else:
+    // a compositor is present: seat state must be consistent
+    wl_poll(w)
+    check(w.seat_caps >= 0 and w.seat_caps < 8, "seat caps in range")
+    if (w.seat_caps & WL_SEAT_POINTER) != 0:
+        check(w.pointer != 0, "pointer created from caps")
+    if (w.seat_caps & WL_SEAT_KEYBOARD) != 0:
+        check(w.keyboard != 0, "keyboard created from caps")
+    if (w.seat_caps & WL_SEAT_TOUCH) != 0:
+        check(w.touch != 0, "touch created from caps")
+    check(wl_keysym_name(w, WL_KEYSYM_ESCAPE) == "Escape", "keysym name escape")
+    check(wl_keysym_name(w, 113) == "q", "keysym name q")
+    wl_close(w)
+
+println("velo-ui wayland input PASS " + str(passed) + " checks")

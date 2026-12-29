@@ -1,0 +1,82 @@
+import "../src/ui"
+
+var passed = 0
+
+dfn check(cond: Bool, msg: Str) -> Unit:
+    if not cond:
+        panic("FAIL: " + msg)
+    passed = passed + 1
+
+// capabilities degrade cleanly
+check(host_supports(CAP_TRIS | CAP_IME, CAP_IME), "cap present")
+check(not host_supports(CAP_TRIS, CAP_GLASS), "cap absent")
+
+// hierarchical keys: same label, different parent, different identity
+var root = ui_key(0, "root")
+var a = ui_key(root, "ok")
+var b = ui_key(ui_key(root, "panel"), "ok")
+check(a != b, "hierarchical keys differ")
+check(a == ui_key(root, "ok"), "keys stable")
+
+// immediate declaration -> flat lanes
+var u = ui_new(320.0)
+var inc = ui_key(root, "inc")
+var dark = ui_key(root, "dark")
+ui_begin_frame(u, 320.0)
+ui_text(u, "Counter", 20.0)
+ui_row_begin(u, 8.0)
+var clicked = ui_button(u, inc, "+1")
+var on = ui_toggle(u, dark, "Dark")
+ui_row_end(u)
+check(not clicked, "no click queued yet")
+check(not on, "toggle starts off")
+check(frame_quad_count(u.frame) == 2, "button+toggle quads encoded")
+check(len(u.frame.texts) == 3, "text lanes encoded")
+println(frame_summary(u.frame))
+
+// host injects events; next frame consumes them, state is retained
+ui_inject_click(u, inc)
+ui_inject_click(u, dark)
+ui_begin_frame(u, 320.0)
+ui_text(u, "Counter", 20.0)
+ui_row_begin(u, 8.0)
+clicked = ui_button(u, inc, "+1")
+on = ui_toggle(u, dark, "Dark")
+ui_row_end(u)
+check(clicked, "click delivered to button")
+check(on, "toggle flipped on")
+
+ui_begin_frame(u, 320.0)
+on = ui_toggle(u, dark, "Dark")
+check(on, "toggle state retained across frames")
+ui_inject_click(u, dark)
+ui_begin_frame(u, 320.0)
+on = ui_toggle(u, dark, "Dark")
+check(not on, "toggle flips back")
+
+// software raster: headless proof of the lane contract
+var f = frame_new()
+frame_quad(f, 10.0, 10.0, 40.0, 20.0, 0.0, color_rgb(255, 0, 0))
+frame_quad(f, 30.0, 10.0, 40.0, 20.0, 10.0, color_rgba(0, 0, 255, 128))
+var bg = color_rgb(233, 237, 244)
+var px = rasterize(f, 100, 50, bg)
+check(raster_pixel(px, 100, 0, 0) == color_pack(bg), "background untouched")
+check(raster_pixel(px, 100, 15, 15) == color_pack(color_rgb(255, 0, 0)), "opaque quad drawn")
+var blended = raster_pixel(px, 100, 35, 15)
+check(blended != color_pack(color_rgb(255, 0, 0)) and blended != color_pack(color_rgb(0, 0, 255)), "alpha quad blended")
+check(raster_pixel(px, 100, 69, 10) == color_pack(bg), "rounded corner cut")
+check(raster_count_not(px, color_pack(bg)) > 1000, "frame covers pixels")
+
+// facade: ui_begin reuses the ui_new width, frame_instances packs
+// the exact 10-float lane hosts present
+var u2 = ui_new(200.0)
+ui_begin(u2)
+ui_rect(u2, 50.0, 20.0, 6.0, color_rgb(255, 0, 128))
+var inst = frame_instances(u2.frame)
+check(len(inst) == 10, "one quad packs to 10 floats")
+check(inst[0] == 0.0 and inst[1] == 0.0 and inst[2] == 50.0 and inst[3] == 20.0, "instance rect exact")
+check(inst[4] == 1.0 and inst[5] == 0.0 and inst[7] == 1.0, "instance color normalized")
+check(inst[8] == 6.0 and inst[9] == 0.0, "instance radius + pad")
+check(u2.width == 200.0, "ui_begin keeps width")
+
+println("velo-ui PASS " + str(passed) + " checks")

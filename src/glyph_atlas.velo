@@ -1,0 +1,239 @@
+// velo-ui glyph atlas: pure Velocodex shelf-packed alpha atlas plus
+// the glyph instance lane a GPU host draws in one instanced call.
+//
+// The atlas is the bridge between text shaping (text_host, HarfBuzz
+// + FreeType) and the GPU present path: shaped glyphs are rasterized
+// once, packed into one alpha texture, cached by (glyph, size), and
+// every frame after that is just instanced quads sampling the atlas.
+// No FFI here -- the alpha buffer and the lane are plain arrays, so
+// packing and cache behaviour are testable headless on every target.
+//
+// Eviction is whole-atlas: when a glyph does not fit, the atlas
+// resets and its generation bumps. Instances emitted against an
+// older generation are invalid, so frame builders must watch the
+// generation (atlas_add_frame in text_host retries for you).
+
+import "ui.velo"
+
+// One glyph instance lane, struct-of-arrays like Frame: destination
+// rect in frame pixels, UV rect into the atlas, and a tint color.
+// A GPU host uploads the atlas alpha as an R8 texture and draws
+// len(x) instances sampling it in one instanced draw.
+struct GlyphLane:
+    x: [Float]
+    y: [Float]
+    w: [Float]
+    h: [Float]
+    u0: [Float]
+    v0: [Float]
+    u1: [Float]
+    v1: [Float]
+    r: [Int]
+    g: [Int]
+    b: [Int]
+    a: [Int]
+
+dfn glyph_lane_new() -> GlyphLane:
+    return GlyphLane(make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0))
+
+dfn glyph_lane_clear(lane: GlyphLane) -> Unit:
+    lane.x = make_array(0, 0.0)
+    lane.y = make_array(0, 0.0)
+    lane.w = make_array(0, 0.0)
+    lane.h = make_array(0, 0.0)
+    lane.u0 = make_array(0, 0.0)
+    lane.v0 = make_array(0, 0.0)
+    lane.u1 = make_array(0, 0.0)
+    lane.v1 = make_array(0, 0.0)
+    lane.r = make_array(0, 0)
+    lane.g = make_array(0, 0)
+    lane.b = make_array(0, 0)
+    lane.a = make_array(0, 0)
+
+dfn glyph_lane_count(lane: GlyphLane) -> Int:
+    return len(lane.x)
+
+// Pack the glyph lane into the flat 12-float instance format every
+// GPU host presents (x, y, w, h, u0, v0, u1, v1, r, g, b, a;
+// colors 0..1). Pair with atlas_version for the present call.
+dfn glyph_lane_instances(lane: GlyphLane) -> [Float]:
+    var out = make_array(0, 0.0)
+    var i = 0
+    while i < len(lane.x):
+        push(out, lane.x[i])
+        push(out, lane.y[i])
+        push(out, lane.w[i])
+        push(out, lane.h[i])
+        push(out, lane.u0[i])
+        push(out, lane.v0[i])
+        push(out, lane.u1[i])
+        push(out, lane.v1[i])
+        push(out, float(lane.r[i]) / 255.0)
+        push(out, float(lane.g[i]) / 255.0)
+        push(out, float(lane.b[i]) / 255.0)
+        push(out, float(lane.a[i]) / 255.0)
+        i = i + 1
+    return out
+
+// The atlas: one alpha byte per texel (row-major, width*height),
+// shelf packing with a 1px gutter so linear filtering never bleeds
+// a neighbouring glyph into a quad edge.
+struct GlyphAtlas:
+    width: Int
+    height: Int
+    alpha: [Int]
+    key_glyph: [Int]
+    key_size: [Int]
+    slot_x: [Int]
+    slot_y: [Int]
+    slot_w: [Int]
+    slot_h: [Int]
+    slot_left: [Int]
+    slot_top: [Int]
+    shelf_x: Int
+    shelf_y: Int
+    shelf_h: Int
+    generation: Int
+    dirty: Bool
+    hits: Int
+    misses: Int
+    resets: Int
+
+dfn atlas_new(width: Int, height: Int) -> GlyphAtlas:
+    var w = width
+    var h = height
+    if w < 16:
+        w = 16
+    if h < 16:
+        h = 16
+    return GlyphAtlas(w, h, make_array(w * h, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, true, 0, 0, 0)
+
+// Drop every cached glyph. The generation bump is how lane builders
+// notice that instances emitted earlier this frame went stale.
+dfn atlas_reset(a: GlyphAtlas) -> Unit:
+    a.alpha = make_array(a.width * a.height, 0)
+    a.key_glyph = make_array(0, 0)
+    a.key_size = make_array(0, 0)
+    a.slot_x = make_array(0, 0)
+    a.slot_y = make_array(0, 0)
+    a.slot_w = make_array(0, 0)
+    a.slot_h = make_array(0, 0)
+    a.slot_left = make_array(0, 0)
+    a.slot_top = make_array(0, 0)
+    a.shelf_x = 0
+    a.shelf_y = 0
+    a.shelf_h = 0
+    a.generation = a.generation + 1
+    a.resets = a.resets + 1
+    a.dirty = true
+
+dfn atlas_glyph_count(a: GlyphAtlas) -> Int:
+    return len(a.key_glyph)
+
+// The version token present calls take: it changes exactly when
+// the alpha bytes change (a new glyph rasterized, or a reset), so
+// hosts re-upload the atlas texture only then. User code passes
+// atlas_version(atlas), never a hand-rolled formula.
+dfn atlas_version(a: GlyphAtlas) -> Int:
+    return a.generation * 1000000 + a.misses
+
+// Cache lookup by (glyph id, pixel size); -1 on a miss. A hit is
+// counted here so hosts can report cache behaviour honestly.
+dfn atlas_lookup(a: GlyphAtlas, glyph: Int, size_px: Int) -> Int:
+    var i = 0
+    while i < len(a.key_glyph):
+        if a.key_glyph[i] == glyph and a.key_size[i] == size_px:
+            a.hits = a.hits + 1
+            return i
+        i = i + 1
+    a.misses = a.misses + 1
+    return 0 - 1
+
+// Pack one alpha bitmap (rows of pitch bytes, top-left bearing
+// left/top as FreeType reports them) into the atlas. Returns the
+// slot index, or -1 when the bitmap can never fit this atlas.
+// When the shelves are full the atlas resets (generation bumps)
+// and the glyph lands in the fresh atlas.
+dfn atlas_insert(a: GlyphAtlas, glyph: Int, size_px: Int, bmp_w: Int, bmp_h: Int, left: Int, top: Int, alpha: [Int], pitch: Int) -> Int:
+    if bmp_w <= 0 or bmp_h <= 0:
+        // inkless glyph (space): cache the empty slot so the lane
+        // builder advances without an instance, no texture space used
+        push(a.key_glyph, glyph)
+        push(a.key_size, size_px)
+        push(a.slot_x, 0)
+        push(a.slot_y, 0)
+        push(a.slot_w, 0)
+        push(a.slot_h, 0)
+        push(a.slot_left, left)
+        push(a.slot_top, top)
+        return len(a.key_glyph) - 1
+    if bmp_w + 2 > a.width or bmp_h + 2 > a.height:
+        return 0 - 1
+    if a.shelf_x + bmp_w + 2 > a.width:
+        a.shelf_x = 0
+        a.shelf_y = a.shelf_y + a.shelf_h
+        a.shelf_h = 0
+    if a.shelf_y + bmp_h + 2 > a.height:
+        atlas_reset(a)
+    var sx = a.shelf_x + 1
+    var sy = a.shelf_y + 1
+    var row = 0
+    while row < bmp_h:
+        var col = 0
+        while col < bmp_w:
+            var src = row * pitch + col
+            if src >= 0 and src < len(alpha):
+                a.alpha[(sy + row) * a.width + sx + col] = alpha[src] & 255
+            col = col + 1
+        row = row + 1
+    a.shelf_x = a.shelf_x + bmp_w + 2
+    if bmp_h + 2 > a.shelf_h:
+        a.shelf_h = bmp_h + 2
+    push(a.key_glyph, glyph)
+    push(a.key_size, size_px)
+    push(a.slot_x, sx)
+    push(a.slot_y, sy)
+    push(a.slot_w, bmp_w)
+    push(a.slot_h, bmp_h)
+    push(a.slot_left, left)
+    push(a.slot_top, top)
+    a.dirty = true
+    return len(a.key_glyph) - 1
+
+dfn atlas_alpha_at(a: GlyphAtlas, x: Int, y: Int) -> Int:
+    if x < 0 or y < 0 or x >= a.width or y >= a.height:
+        return 0
+    return a.alpha[y * a.width + x]
+
+dfn atlas_ink_texels(a: GlyphAtlas) -> Int:
+    var n = 0
+    var i = 0
+    while i < len(a.alpha):
+        if a.alpha[i] > 0:
+            n = n + 1
+        i = i + 1
+    return n
+
+// Append one glyph instance: pen/baseline in frame pixels, offsets
+// from shaping. Inkless slots append nothing and return false.
+dfn glyph_lane_push(lane: GlyphLane, a: GlyphAtlas, slot: Int, pen_x: Float, baseline_y: Float, x_offset: Float, y_offset: Float, c: Color) -> Bool:
+    if slot < 0 or slot >= len(a.key_glyph):
+        return false
+    if a.slot_w[slot] <= 0 or a.slot_h[slot] <= 0:
+        return false
+    push(lane.x, pen_x + x_offset + float(a.slot_left[slot]))
+    push(lane.y, baseline_y - y_offset - float(a.slot_top[slot]))
+    push(lane.w, float(a.slot_w[slot]))
+    push(lane.h, float(a.slot_h[slot]))
+    push(lane.u0, float(a.slot_x[slot]) / float(a.width))
+    push(lane.v0, float(a.slot_y[slot]) / float(a.height))
+    push(lane.u1, float(a.slot_x[slot] + a.slot_w[slot]) / float(a.width))
+    push(lane.v1, float(a.slot_y[slot] + a.slot_h[slot]) / float(a.height))
+    push(lane.r, c.r)
+    push(lane.g, c.g)
+    push(lane.b, c.b)
+    push(lane.a, c.a)
+    return true
+
+dfn atlas_summary(a: GlyphAtlas) -> Str:
+    return "atlas " + str(a.width) + "x" + str(a.height) + " glyphs=" + str(len(a.key_glyph)) + " hits=" + str(a.hits) + " misses=" + str(a.misses) + " resets=" + str(a.resets) + " generation=" + str(a.generation)

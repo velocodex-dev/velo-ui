@@ -1,0 +1,198 @@
+// velo-ui Linux window host: a real X11 window via
+// @dlopen("libX11.so.6"), no C shim, no link-time dependency.
+// Present path here: frame lane -> Vulkan offscreen quad pipeline
+// (velo-gpu) -> readback pixels -> XPutImage blit. For direct
+// present, velo-gpu's vulkan_swapchain module takes the same lane
+// through a VK_KHR_xlib_surface swapchain instead. Events: ButtonPress
+// clicks are polled and handed to the app as packed coordinates,
+// which the app turns into ui_inject_click keys (hit-testing stays
+// in the engine/app, the host only reports raw input).
+//
+// Fail-closed: no DISPLAY / no libX11 -> display == 0, never a panic.
+
+struct XWindow:
+    lib: Int
+    display: Int
+    window: Int
+    gc: Int
+    width: Int
+    height: Int
+    s_pending: Int
+    s_next_event: Int
+    s_put_image: Int
+    s_create_image: Int
+    s_destroy_image: Int
+    s_get_image: Int
+    s_flush: Int
+    s_destroy_window: Int
+    s_free_gc: Int
+    s_close_display: Int
+    visual: Int
+    depth: Int
+
+dfn xw_zero(n: Int) -> Ptr:
+    var p = @alloc(n)
+    [unlock-memory-partial]:
+        @memset(p, 0, n)
+    return p
+
+dfn xw_sym(lib: Ptr, name: Str) -> Int:
+    var p = @dlsym(lib, name)
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = @pbits(p)
+    return bits
+
+dfn x11_open(width: Int, height: Int, title: Str) -> XWindow:
+    var w = XWindow(0, 0, 0, 0, width, height, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    var lib = @dlopen("libX11.so.6")
+    [unlock-memory-partial]:
+        w.lib = @pbits(lib)
+    if w.lib == 0:
+        return w
+    var s_open = xw_sym(lib, "XOpenDisplay")
+    var s_screen = xw_sym(lib, "XDefaultScreen")
+    var s_root = xw_sym(lib, "XRootWindow")
+    var s_create = xw_sym(lib, "XCreateSimpleWindow")
+    var s_map = xw_sym(lib, "XMapWindow")
+    var s_name = xw_sym(lib, "XStoreName")
+    var s_select = xw_sym(lib, "XSelectInput")
+    var s_gc = xw_sym(lib, "XCreateGC")
+    var s_visual = xw_sym(lib, "XDefaultVisual")
+    var s_depth = xw_sym(lib, "XDefaultDepth")
+    var s_black = xw_sym(lib, "XBlackPixel")
+    var s_white = xw_sym(lib, "XWhitePixel")
+    w.s_pending = xw_sym(lib, "XPending")
+    w.s_next_event = xw_sym(lib, "XNextEvent")
+    w.s_put_image = xw_sym(lib, "XPutImage")
+    w.s_create_image = xw_sym(lib, "XCreateImage")
+    w.s_destroy_image = xw_sym(lib, "XDestroyImage")
+    w.s_get_image = xw_sym(lib, "XGetImage")
+    w.s_flush = xw_sym(lib, "XFlush")
+    w.s_destroy_window = xw_sym(lib, "XDestroyWindow")
+    w.s_free_gc = xw_sym(lib, "XFreeGC")
+    w.s_close_display = xw_sym(lib, "XCloseDisplay")
+    if s_open == 0 or s_create == 0:
+        return w
+    var rc = 0
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(s_open), 0)
+    w.display = rc
+    if w.display == 0:
+        return w
+    var screen = 0
+    [unlock-memory-partial]:
+        screen = @call_ptr(@pfrombits(s_screen), w.display)
+    var root = 0
+    var black = 0
+    var white = 0
+    [unlock-memory-partial]:
+        root = @call_ptr(@pfrombits(s_root), w.display, screen)
+        black = @call_ptr(@pfrombits(s_black), w.display, screen)
+        white = @call_ptr(@pfrombits(s_white), w.display, screen)
+        w.visual = @call_ptr(@pfrombits(s_visual), w.display, screen)
+        w.depth = @call_ptr(@pfrombits(s_depth), w.display, screen)
+    [unlock-memory-partial]:
+        w.window = @call_ptr(@pfrombits(s_create), w.display, root, 0, 0, width, height, 1, black, white)
+    if w.window == 0:
+        w.display = 0
+        return w
+    var title_buf = xw_zero(len(title) + 1)
+    var i = 0
+    while i < len(title):
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(@pbits(title_buf) + i), title[i])
+        i = i + 1
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(s_name), w.display, w.window, title_buf)
+        // ExposureMask | ButtonPressMask | KeyPressMask | StructureNotifyMask
+        @call_ptr(@pfrombits(s_select), w.display, w.window, 32768 + 4 + 1 + 131072)
+        w.gc = @call_ptr(@pfrombits(s_gc), w.display, w.window, 0, 0)
+        @call_ptr(@pfrombits(s_map), w.display, w.window)
+        @call_ptr(@pfrombits(w.s_flush), w.display)
+    return w
+
+// Present packed RGBA pixels (r | g<<8 | b<<16 | a<<24) with one
+// XPutImage blit. Returns false when the window is not open.
+dfn x11_present(w: XWindow, pixels: [Int]) -> Bool:
+    if w.display == 0 or len(pixels) < w.width * w.height:
+        return false
+    var data = xw_zero(w.width * w.height * 4)
+    var base = 0
+    [unlock-memory-partial]:
+        base = @pbits(data)
+    var i = 0
+    while i < w.width * w.height:
+        var px = pixels[i]
+        var bgra = ((px & 255) << 16) | (px & 65280) | ((px >> 16) & 255)
+        [unlock-memory-partial]:
+            @store_u32(@pfrombits(base + 4 * i), bgra)
+        i = i + 1
+    var image = 0
+    [unlock-memory-partial]:
+        image = @call_ptr(@pfrombits(w.s_create_image), w.display, w.visual, w.depth, 2, 0, data, w.width, w.height, 32, w.width * 4)
+    if image == 0:
+        return false
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(w.s_put_image), w.display, w.window, w.gc, image, 0, 0, 0, 0, w.width, w.height)
+        @call_ptr(@pfrombits(w.s_flush), w.display)
+        // XDestroyImage would free() our arena data; detach it first.
+        @store_u64(@pfrombits(image + 16), 0)
+        @call_ptr(@pfrombits(w.s_destroy_image), image)
+    return true
+
+// Read one pixel back from the window (proof / tests).
+// Returns packed RGBA or -1.
+dfn x11_read_pixel(w: XWindow, x: Int, y: Int) -> Int:
+    if w.display == 0:
+        return 0 - 1
+    var image = 0
+    [unlock-memory-partial]:
+        image = @call_ptr(@pfrombits(w.s_get_image), w.display, w.window, x, y, 1, 1, 0 - 1, 2)
+    if image == 0:
+        return 0 - 1
+    var pixel = 0 - 1
+    [unlock-memory-partial]:
+        var data = @load_u64(@pfrombits(image + 16))
+        var bgra = @load_u32(@pfrombits(data))
+        pixel = ((bgra & 255) << 16) | (bgra & 65280) | ((bgra >> 16) & 255) | (255 << 24)
+        @call_ptr(@pfrombits(w.s_destroy_image), image)
+    return pixel
+
+// Poll one event without blocking.
+//   >= 0 : ButtonPress packed x | y<<16
+//   -1   : no event / other event
+//   -2   : KeyPress or ClientMessage (app should quit)
+dfn x11_poll(w: XWindow) -> Int:
+    if w.display == 0:
+        return 0 - 2
+    var pending = 0
+    [unlock-memory-partial]:
+        pending = @call_ptr(@pfrombits(w.s_pending), w.display)
+    if pending <= 0:
+        return 0 - 1
+    var event = xw_zero(192)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(w.s_next_event), w.display, event)
+    var etype = 0
+    [unlock-memory-partial]:
+        etype = @load_u32(event)
+    if etype == 4:
+        var ex = 0
+        var ey = 0
+        [unlock-memory-partial]:
+            ex = @load_u32(@pfrombits(@pbits(event) + 64))
+            ey = @load_u32(@pfrombits(@pbits(event) + 68))
+        return ex | (ey << 16)
+    if etype == 2 or etype == 33:
+        return 0 - 2
+    return 0 - 1
+
+dfn x11_close(w: XWindow) -> Unit:
+    if w.display == 0:
+        return
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(w.s_free_gc), w.display, w.gc)
+        @call_ptr(@pfrombits(w.s_destroy_window), w.display, w.window)
+        @call_ptr(@pfrombits(w.s_close_display), w.display)
+    w.display = 0

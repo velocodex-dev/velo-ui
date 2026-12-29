@@ -1,0 +1,78 @@
+// Text host proof: HarfBuzz shaping + FreeType raster, headless.
+// Run from the package directory:
+//   velocodex run tests/test_text_host.velo
+import "../src/text_host"
+
+var passed = 0
+
+dfn check(cond: Bool, msg: Str) -> Unit:
+    if not cond:
+        panic("FAIL: " + msg)
+    passed = passed + 1
+
+// fail-closed: missing font file is a value, not a crash
+var missing = text_host_open("/nonexistent/font.ttf")
+check(not missing.ok, "missing font fail-closed")
+check(text_measure(missing, "hello", 16) == 0.0, "missing host measures 0")
+
+var host = text_host_open("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+if not host.ok:
+    host = text_host_open("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf")
+check(host.ok, "font opens")
+
+// shaping: ligature collapses "ffi" to fewer glyphs than characters
+var ffi = text_shape(host, "ffi", 32)
+println("ffi glyphs=" + str(len(ffi.glyphs)) + " width=" + str(ffi.width))
+check(len(ffi.glyphs) >= 1 and len(ffi.glyphs) < 3, "ffi ligature shaped")
+check(ffi.width > 0.0, "ffi width positive")
+
+// kerning: "AV" is narrower than "A" + "V" shaped separately
+var av = text_measure(host, "AV", 64)
+var a_plus_v = text_measure(host, "A", 64) + text_measure(host, "V", 64)
+println("AV width=" + str(av) + " A+V=" + str(a_plus_v))
+check(av < a_plus_v, "AV kerned narrower")
+
+// measure scales with size and length
+var w16 = text_measure(host, "Velocodex", 16)
+var w32 = text_measure(host, "Velocodex", 32)
+println("Velocodex w16=" + str(w16) + " w32=" + str(w32))
+check(w16 > 0.0 and w32 > w16 * 1.8 and w32 < w16 * 2.2, "measure scales with size")
+check(text_ascender(host, 32) > 16.0 and text_ascender(host, 32) < 40.0, "ascender sane")
+
+// raster: drawing a run inks pixels, empty run does not
+var W = 320
+var H = 80
+var px = make_array(W * H, color_pack(color_rgb(233, 237, 244)))
+var drawn_w = text_draw(host, px, W, H, 10.0, 10.0, 32, "Velocodex ffi AV", color_rgb(20, 24, 40))
+var ink = raster_count_not(px, color_pack(color_rgb(233, 237, 244)))
+println("drawn width=" + str(drawn_w) + " ink pixels=" + str(ink))
+check(drawn_w > 100.0, "draw returns shaped width")
+check(ink > 200, "glyph coverage inked pixels")
+
+// frame lanes: engine text runs drawn over the quad raster
+var u = ui_new(320.0)
+ui_begin_frame(u, 320.0)
+ui_text(u, "Count: 2", 20.0)
+ui_row_begin(u, 8.0)
+var clicked = ui_button(u, ui_key(0, "inc"), "+1")
+ui_row_end(u)
+var frame_px = rasterize(u.frame, 320, 120, color_rgb(233, 237, 244))
+var before = raster_count_not(frame_px, color_pack(color_rgb(233, 237, 244)))
+var lanes = text_draw_frame(host, u.frame, frame_px, 320, 120, color_rgb(20, 24, 40))
+var after = raster_count_not(frame_px, color_pack(color_rgb(233, 237, 244)))
+println("frame text lanes=" + str(lanes) + " ink before=" + str(before) + " after=" + str(after))
+check(lanes == 2, "both text lanes drawn")
+check(after > before, "text added ink over quads")
+
+// complex script: Arabic shaping produces joined glyphs in visual
+// order (glyph ids are not the input codepoints)
+var ar_host = text_host_open("/usr/share/fonts/truetype/noto/NotoNaskhArabic-Bold.ttf")
+if ar_host.ok:
+    var ar = text_shape(ar_host, "سلام", 32)
+    println("arabic glyphs=" + str(len(ar.glyphs)) + " width=" + str(ar.width))
+    check(len(ar.glyphs) >= 1 and ar.width > 0.0, "arabic shaped")
+    text_host_close(ar_host)
+
+text_host_close(host)
+check(not host.ok, "close releases host")
+println("velo-ui text host PASS " + str(passed) + " checks")

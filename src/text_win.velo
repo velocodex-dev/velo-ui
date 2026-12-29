@@ -1,0 +1,310 @@
+// velo-ui Windows text host: DirectWrite grayscale glyphs into
+// the shared GlyphAtlas for a D3D12 host. Clean native port of
+// the principles that make modern Windows UI text read sharp:
+// Segoe UI Variable Text when present, natural-symmetric
+// rendering with grid fitting, fractional advances, and four
+// quarter-pixel horizontal subbins instead of snapping every
+// glyph to a whole pixel. No headers, no C shim: dwrite.dll is
+// dlopened and COM layouts are written by hand. ASCII 32..126;
+// off Windows open fails closed (ok=false).
+
+import "glyph_atlas.velo"
+import "std:math"
+
+struct WinText:
+    ok: Bool
+    factory: Int
+    face_regular: Int
+    face_semibold: Int
+    upem_regular: Int
+    upem_semibold: Int
+
+dfn _wt_zero(n: Int) -> Ptr:
+    var p = @alloc(n)
+    [unlock-memory-partial]:
+        @memset(p, 0, n)
+    return p
+
+dfn _wt_bits(p: Ptr) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @pbits(p)
+    return v
+
+dfn _wt_w32(p: Ptr, off: Int, v: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u32(@pfrombits(@pbits(p) + off), v)
+
+dfn _wt_w64(p: Ptr, off: Int, v: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u64(@pfrombits(@pbits(p) + off), v)
+
+dfn _wt_r64(p: Ptr, off: Int) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @load_u64(@pfrombits(@pbits(p) + off))
+    return v
+
+dfn _wt_u32(v: Int) -> Int:
+    return v & 4294967295
+
+dfn _wt_i32(p: Ptr, off: Int) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @load_u32(@pfrombits(@pbits(p) + off))
+    if v >= 2147483648:
+        return v - 4294967296
+    return v
+
+dfn _wt_vt(obj: Int, slot: Int) -> Int:
+    var vt = 0
+    var fptr = 0
+    [unlock-memory-partial]:
+        vt = @load_u64(@pfrombits(obj))
+        fptr = @load_u64(@pfrombits(vt + slot * 8))
+    return fptr
+
+dfn _wt_release(obj: Int) -> Unit:
+    if obj != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(_wt_vt(obj, 2)), obj)
+
+dfn _wt_wstr(s: Str) -> Ptr:
+    var buf = _wt_zero((len(s) + 1) * 2)
+    var i = 0
+    while i < len(s):
+        [unlock-memory-partial]:
+            @store_u16(@pfrombits(@pbits(buf) + i * 2), s[i])
+        i = i + 1
+    return buf
+
+dfn _wt_iid_factory3() -> Ptr:
+    var g = _wt_zero(16)
+    var bytes = [195, 65, 27, 154, 187, 211, 106, 70, 135, 252, 254, 103, 85, 106, 59, 101]
+    var i = 0
+    while i < 16:
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(@pbits(g) + i), bytes[i])
+        i = i + 1
+    return g
+
+dfn _wt_face(collection: Int, family: Str, weight: Int) -> Int:
+    var name = _wt_wstr(family)
+    var idx_out = _wt_zero(8)
+    var exists_out = _wt_zero(8)
+    var hr = 0
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_wt_vt(collection, 5)), collection, name, idx_out, exists_out)
+    if _wt_u32(hr) != 0:
+        return 0
+    var exists = 0
+    var index = 0
+    [unlock-memory-partial]:
+        exists = @load_u32(exists_out)
+        index = @load_u32(idx_out)
+    if exists == 0:
+        return 0
+    var out = _wt_zero(8)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_wt_vt(collection, 4)), collection, index, out)
+    if _wt_u32(hr) != 0:
+        return 0
+    var fam = _wt_r64(out, 0)
+    _wt_w64(out, 0, 0)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_wt_vt(fam, 7)), fam, weight, 5, 0, out)
+    _wt_release(fam)
+    if _wt_u32(hr) != 0:
+        return 0
+    var font = _wt_r64(out, 0)
+    _wt_w64(out, 0, 0)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_wt_vt(font, 13)), font, out)
+    _wt_release(font)
+    if _wt_u32(hr) != 0:
+        return 0
+    return _wt_r64(out, 0)
+
+dfn _wt_upem(face: Int) -> Int:
+    var metrics = _wt_zero(20)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(_wt_vt(face, 8)), face, metrics)
+    var upem = 0
+    [unlock-memory-partial]:
+        upem = @load_u16(metrics)
+    if upem <= 0:
+        return 2048
+    return upem
+
+dfn win_text_open() -> WinText:
+    var h = WinText(false, 0, 0, 0, 2048, 2048)
+    var lib = @dlopen("dwrite.dll")
+    if _wt_bits(lib) == 0:
+        return h
+    var create = _wt_bits(@dlsym(lib, "DWriteCreateFactory"))
+    if create == 0:
+        return h
+    var out = _wt_zero(8)
+    var iid = _wt_iid_factory3()
+    var hr = 0
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(create), 0, iid, out)
+    if _wt_u32(hr) != 0:
+        return h
+    h.factory = _wt_r64(out, 0)
+    _wt_w64(out, 0, 0)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_wt_vt(h.factory, 3)), h.factory, out, 0)
+    if _wt_u32(hr) != 0:
+        return h
+    var collection = _wt_r64(out, 0)
+    h.face_regular = _wt_face(collection, "Segoe UI Variable Text", 400)
+    if h.face_regular == 0:
+        h.face_regular = _wt_face(collection, "Segoe UI", 400)
+    h.face_semibold = _wt_face(collection, "Segoe UI Variable Text", 600)
+    if h.face_semibold == 0:
+        h.face_semibold = _wt_face(collection, "Segoe UI", 600)
+    _wt_release(collection)
+    if h.face_regular == 0:
+        return h
+    if h.face_semibold == 0:
+        h.face_semibold = h.face_regular
+    h.upem_regular = _wt_upem(h.face_regular)
+    h.upem_semibold = _wt_upem(h.face_semibold)
+    h.ok = true
+    return h
+
+dfn _wt_face_for(h: WinText, size_px: Int) -> Int:
+    if size_px >= 28:
+        return h.face_semibold
+    return h.face_regular
+
+dfn _wt_glyph_index(face: Int, code: Int) -> Int:
+    var cp = _wt_zero(4)
+    var gid = _wt_zero(2)
+    _wt_w32(cp, 0, code)
+    var hr = 0
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_wt_vt(face, 11)), face, cp, 1, gid)
+    if _wt_u32(hr) != 0:
+        return 0
+    var v = 0
+    [unlock-memory-partial]:
+        v = @load_u16(gid)
+    return v
+
+dfn win_text_advance(h: WinText, code: Int, size_px: Int) -> Float:
+    if h.ok == false:
+        return 0.0
+    var face = _wt_face_for(h, size_px)
+    var gid = _wt_glyph_index(face, code)
+    var ids = _wt_zero(2)
+    [unlock-memory-partial]:
+        @store_u16(ids, gid)
+    var metrics = _wt_zero(28)
+    var hr = 0
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_wt_vt(face, 10)), face, ids, 1, metrics, 0)
+    if _wt_u32(hr) != 0:
+        return float(size_px) * 0.5
+    var adv = 0
+    [unlock-memory-partial]:
+        adv = @load_u32(@pfrombits(@pbits(metrics) + 4))
+    var upem = h.upem_regular
+    if size_px >= 28:
+        upem = h.upem_semibold
+    return float(adv) * float(size_px) / float(upem)
+
+dfn _wt_glyph(h: WinText, atlas: GlyphAtlas, code: Int, size_px: Int, subbin: Int) -> Int:
+    var key = code * 4 + subbin
+    var slot = atlas_lookup(atlas, key, size_px)
+    if slot >= 0:
+        return slot
+    var face = _wt_face_for(h, size_px)
+    var gid = _wt_glyph_index(face, code)
+    var ids = _wt_zero(2)
+    [unlock-memory-partial]:
+        @store_u16(ids, gid)
+    var adv = _wt_zero(4)
+    [unlock-memory-partial]:
+        @store_f32(adv, win_text_advance(h, code, size_px))
+    var offsets = _wt_zero(8)
+    var run = _wt_zero(48)
+    _wt_w64(run, 0, face)
+    [unlock-memory-partial]:
+        @store_f32(@pfrombits(@pbits(run) + 8), float(size_px))
+    _wt_w32(run, 12, 1)
+    _wt_w64(run, 16, _wt_bits(ids))
+    _wt_w64(run, 24, _wt_bits(adv))
+    _wt_w64(run, 32, _wt_bits(offsets))
+    var matrix = _wt_zero(24)
+    [unlock-memory-partial]:
+        @store_f32(matrix, 1.0)
+        @store_f32(@pfrombits(@pbits(matrix) + 12), 1.0)
+    var out = _wt_zero(8)
+    var hr = 0
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_wt_vt(h.factory, 31)), h.factory, run, matrix, 5, 0, 2, 1, float(subbin) * 0.25, 0.0, out)
+    if _wt_u32(hr) != 0:
+        return 0 - 1
+    var analysis = _wt_r64(out, 0)
+    var bounds = _wt_zero(16)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_wt_vt(analysis, 3)), analysis, 0, bounds)
+    if _wt_u32(hr) != 0:
+        _wt_release(analysis)
+        return 0 - 1
+    var left = _wt_i32(bounds, 0)
+    var top = _wt_i32(bounds, 4)
+    var right = _wt_i32(bounds, 8)
+    var bottom = _wt_i32(bounds, 12)
+    var bw = right - left
+    var bh = bottom - top
+    if bw <= 0 or bh <= 0:
+        _wt_release(analysis)
+        return atlas_insert(atlas, key, size_px, 0, 0, 0, 0, make_array(0, 0), 0)
+    var buf = _wt_zero(bw * bh)
+    [unlock-memory-partial]:
+        hr = @call_ptr(@pfrombits(_wt_vt(analysis, 4)), analysis, 0, bounds, buf, bw * bh)
+    _wt_release(analysis)
+    if _wt_u32(hr) != 0:
+        return 0 - 1
+    var alpha = make_array(bw * bh, 0)
+    var i = 0
+    while i < bw * bh:
+        [unlock-memory-partial]:
+            alpha[i] = @load_u8(@pfrombits(@pbits(buf) + i))
+        i = i + 1
+    return atlas_insert(atlas, key, size_px, bw, bh, left, 0 - top, alpha, bw)
+
+dfn win_text_add(h: WinText, atlas: GlyphAtlas, lane: GlyphLane, x: Float, baseline: Float, size_px: Int, s: Str, c: Color) -> Float:
+    if h.ok == false:
+        return 0.0
+    var pen = x
+    var base = round(baseline)
+    var i = 0
+    while i < len(s):
+        var code = s[i]
+        if code >= 32 and code < 127:
+            var fl = floor(pen)
+            var subbin = int((pen - fl) * 4.0 + 0.5)
+            if subbin >= 4:
+                fl = fl + 1.0
+                subbin = 0
+            var slot = _wt_glyph(h, atlas, code, size_px, subbin)
+            if slot >= 0:
+                glyph_lane_push(lane, atlas, slot, fl, base, 0.0, 0.0, c)
+            pen = pen + win_text_advance(h, code, size_px)
+        i = i + 1
+    return pen - x
+
+dfn win_text_measure(h: WinText, size_px: Int, s: Str) -> Float:
+    if h.ok == false:
+        return 0.0
+    var w = 0.0
+    var i = 0
+    while i < len(s):
+        if s[i] >= 32 and s[i] < 127:
+            w = w + win_text_advance(h, s[i], size_px)
+        i = i + 1
+    return w

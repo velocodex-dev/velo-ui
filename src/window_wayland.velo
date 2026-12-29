@@ -1,0 +1,1251 @@
+// velo-ui Wayland window host (Linux): a real xdg-shell toplevel
+// over @dlopen("libwayland-client.so.0"), no C shim, no link-time
+// dependency. The lane is presented by velo-gpu's swapchain module
+// through VK_KHR_wayland_surface on the (display, surface) pair
+// this host hands out.
+//
+// Listeners without function values: Velocodex has no C callbacks,
+// so each listener entry is a tiny executable trampoline (one mmap
+// page, x86-64) that records its register arguments into a slot
+// ring; wl_poll drains the rings in plain Velo. xdg-shell interface
+// descriptors (wl_interface / wl_message) are built by hand in
+// memory, the same way the Vulkan struct layouts are.
+//
+// Fail-closed: no compositor / no xdg_wm_base -> display == 0,
+// never a panic. The wl_seat is bound when advertised; pointer
+// and keyboard objects are created as seat capabilities arrive
+// (including hotplug), and wl_poll normalizes their events into
+// a queue the app drains each frame (wl_event_* / wl_events_clear).
+// Touch points are tracked by id. Key/button codes are raw evdev
+// codes; when libxkbcommon is present the compositor keymap is
+// parsed and each key event also carries its keysym and UTF-8
+// text (wl_event_keysym / wl_event_text), otherwise both stay
+// empty and the raw code is all the app gets.
+
+struct WlWindow:
+    display: Int
+    registry: Int
+    compositor: Int
+    wm_base: Int
+    surface: Int
+    xdg_surface: Int
+    toplevel: Int
+    width: Int
+    height: Int
+    configured: Bool
+    closed: Bool
+    globals_seen: Int
+    s_marshal: Int
+    s_add_listener: Int
+    s_roundtrip: Int
+    s_dispatch_pending: Int
+    s_flush: Int
+    s_disconnect: Int
+    s_proxy_destroy: Int
+    slot_registry: Int
+    slot_global_remove: Int
+    slot_ping: Int
+    slot_xdg_configure: Int
+    slot_toplevel_configure: Int
+    slot_toplevel_close: Int
+    seen_ping: Int
+    seen_xdg_configure: Int
+    seen_toplevel_configure: Int
+    seen_toplevel_close: Int
+    seat: Int
+    pointer: Int
+    keyboard: Int
+    seat_version: Int
+    seat_caps: Int
+    iface_pointer: Int
+    iface_keyboard: Int
+    s_close: Int
+    stub_ignore: Int
+    pointer_x: Float
+    pointer_y: Float
+    pointer_focus: Bool
+    keyboard_focus: Bool
+    buttons: Int
+    last_key: Int
+    last_key_state: Int
+    mod_depressed: Int
+    mod_latched: Int
+    mod_locked: Int
+    keymap_format: Int
+    repeat_rate: Int
+    repeat_delay: Int
+    slot_seat_caps: Int
+    slot_ptr_enter: Int
+    slot_ptr_leave: Int
+    slot_ptr_motion: Int
+    slot_ptr_button: Int
+    slot_ptr_axis: Int
+    slot_kbd_keymap: Int
+    slot_kbd_enter: Int
+    slot_kbd_leave: Int
+    slot_kbd_key: Int
+    slot_kbd_modifiers: Int
+    slot_kbd_repeat: Int
+    slot_ignore: Int
+    seen_seat_caps: Int
+    seen_ptr_enter: Int
+    seen_ptr_leave: Int
+    seen_ptr_motion: Int
+    seen_ptr_button: Int
+    seen_ptr_axis: Int
+    seen_kbd_keymap: Int
+    seen_kbd_enter: Int
+    seen_kbd_leave: Int
+    seen_kbd_key: Int
+    seen_kbd_modifiers: Int
+    seen_kbd_repeat: Int
+    ev_kind: [Int]
+    ev_code: [Int]
+    ev_state: [Int]
+    ev_time: [Int]
+    ev_serial: [Int]
+    ev_x: [Float]
+    ev_y: [Float]
+    touch: Int
+    iface_touch: Int
+    touch_focus: Bool
+    touch_active: Int
+    touch_last_id: Int
+    touch_x: Float
+    touch_y: Float
+    touch_ids: [Int]
+    slot_touch_down: Int
+    slot_touch_up: Int
+    slot_touch_motion: Int
+    slot_touch_frame: Int
+    slot_touch_cancel: Int
+    slot_touch_shape: Int
+    slot_touch_orientation: Int
+    seen_touch_down: Int
+    seen_touch_up: Int
+    seen_touch_motion: Int
+    seen_touch_frame: Int
+    seen_touch_cancel: Int
+    seen_touch_shape: Int
+    seen_touch_orientation: Int
+    last_keysym: Int
+    last_text: Str
+    keymap_ok: Bool
+    xkb_ctx: Int
+    xkb_keymap: Int
+    xkb_state: Int
+    xkb_group: Int
+    s_xkb_ctx_new: Int
+    s_xkb_keymap_str: Int
+    s_xkb_state_new: Int
+    s_xkb_update_mask: Int
+    s_xkb_one_sym: Int
+    s_xkb_utf8: Int
+    s_xkb_name: Int
+    s_xkb_state_unref: Int
+    s_xkb_keymap_unref: Int
+    s_xkb_ctx_unref: Int
+    s_mmap: Int
+    s_munmap: Int
+    s_lseek: Int
+    s_memcpy: Int
+    ev_keysym: [Int]
+    ev_text: [Str]
+    s_prepare_read: Int
+    s_read_events: Int
+    s_cancel_read: Int
+    s_get_fd: Int
+    s_poll_fd: Int
+
+// ---- normalized input events (wl_poll queue) ----
+const WL_EV_SEAT_CAPS = 1
+const WL_EV_POINTER_ENTER = 2
+const WL_EV_POINTER_LEAVE = 3
+const WL_EV_POINTER_MOTION = 4
+const WL_EV_POINTER_BUTTON = 5
+const WL_EV_POINTER_AXIS = 6
+const WL_EV_KEY_ENTER = 7
+const WL_EV_KEY_LEAVE = 8
+const WL_EV_KEY = 9
+const WL_EV_MODIFIERS = 10
+const WL_EV_TOUCH_DOWN = 11
+const WL_EV_TOUCH_UP = 12
+const WL_EV_TOUCH_MOTION = 13
+const WL_EV_TOUCH_FRAME = 14
+const WL_EV_TOUCH_CANCEL = 15
+const WL_EV_TOUCH_SHAPE = 16
+const WL_EV_TOUCH_ORIENTATION = 17
+// common xkb keysyms (wl_event_keysym values)
+const WL_KEYSYM_BACKSPACE = 65288
+const WL_KEYSYM_TAB = 65289
+const WL_KEYSYM_RETURN = 65293
+const WL_KEYSYM_ESCAPE = 65307
+const WL_KEYSYM_LEFT = 65361
+const WL_KEYSYM_UP = 65362
+const WL_KEYSYM_RIGHT = 65363
+const WL_KEYSYM_DOWN = 65364
+const WL_KEYSYM_SHIFT_L = 65505
+const WL_KEYSYM_CONTROL_L = 65507
+const WL_KEYSYM_ALT_L = 65513
+const WL_KEYSYM_SUPER_L = 65515
+const WL_KEYSYM_SPACE = 32
+const WL_SEAT_POINTER = 1
+const WL_SEAT_KEYBOARD = 2
+const WL_SEAT_TOUCH = 4
+const WL_BTN_LEFT = 272
+const WL_BTN_RIGHT = 273
+const WL_BTN_MIDDLE = 274
+const WL_PRESSED = 1
+const WL_RELEASED = 0
+
+// C-retained memory (event slots, listener arrays, interface
+// descriptors) must not come from @alloc: only its address bits
+// are kept, so the reclaim pass may reuse the block for the next
+// allocation and every slot would alias the same address.
+// libc malloc memory is outside reclaim and stays put.
+var _wl_s_malloc = 0
+var _wl_s_free = 0
+
+dfn _wl_zero(n: Int) -> Ptr:
+    if _wl_s_malloc == 0:
+        var libc = @dlopen("libc.so.6")
+        _wl_s_malloc = _wl_sym(libc, "malloc")
+        _wl_s_free = _wl_sym(libc, "free")
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = @call_ptr(@pfrombits(_wl_s_malloc), n)
+        @memset(@pfrombits(bits), 0, n)
+        return @pfrombits(bits)
+    return @alloc(0)
+
+dfn _wl_free_bits(bits: Int) -> Unit:
+    if bits != 0 and _wl_s_free != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(_wl_s_free), bits)
+
+dfn _wl_sym(lib: Ptr, name: Str) -> Int:
+    var p = @dlsym(lib, name)
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = @pbits(p)
+    return bits
+
+dfn _wl_cstr(s: Str) -> Ptr:
+    var buf = _wl_zero(len(s) + 1)
+    var base = 0
+    [unlock-memory-partial]:
+        base = @pbits(buf)
+    var i = 0
+    while i < len(s):
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(base + i), s[i])
+        i = i + 1
+    return buf
+
+dfn _wl_str_at(ptr: Int) -> Str:
+    var arr = make_array(0, 0)
+    var i = 0
+    var done = false
+    while not done and i < 128:
+        var c = 0
+        [unlock-memory-partial]:
+            c = @load_u8(@pfrombits(ptr + i))
+        if c == 0:
+            done = true
+        else:
+            push(arr, c)
+            i = i + 1
+    return str_from_bytes(arr)
+
+dfn _wl_w32(p: Ptr, off: Int, v: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u32(@pfrombits(@pbits(p) + off), v)
+
+dfn _wl_w64(p: Ptr, off: Int, v: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u64(@pfrombits(@pbits(p) + off), v)
+
+// ---- event trampolines ----
+// Stub (78 bytes, verified against an assembler and by calling
+// it with 8 arguments): records rdi/rsi/rdx/rcx/r8/r9 plus the
+// two stack arguments into slot[16 + count*64], increments the
+// count at slot[0], returns. The stack arguments matter for
+// wl_touch.down (x/y) and wl_keyboard.modifiers (group). Slot
+// capacity is patched in as imm8.
+var _wl_stub_page = 0
+var _wl_stub_used = 0
+
+dfn _wl_make_trampoline(slot: Int, capacity: Int) -> Int:
+    if _wl_stub_page == 0 or _wl_stub_used + 128 > 4096:
+        var libc = @dlopen("libc.so.6")
+        var s_mmap = _wl_sym(libc, "mmap")
+        if s_mmap == 0:
+            return 0
+        [unlock-memory-partial]:
+            // PROT_READ|WRITE|EXEC, MAP_PRIVATE|MAP_ANONYMOUS
+            _wl_stub_page = @call_ptr(@pfrombits(s_mmap), 0, 4096, 7, 34, 0 - 1, 0)
+        if _wl_stub_page == 0 - 1:
+            _wl_stub_page = 0
+            return 0
+        _wl_stub_used = 0
+    var stub = [83, 72, 187, 0, 0, 0, 0, 0, 0, 0, 0, 72, 139, 3, 72, 131, 248, 64, 115, 56, 73, 137, 194, 77, 107, 210, 64, 78, 141, 92, 19, 16, 73, 137, 59, 73, 137, 115, 8, 73, 137, 83, 16, 73, 137, 75, 24, 77, 137, 67, 32, 77, 137, 75, 40, 72, 139, 68, 36, 16, 73, 137, 67, 48, 72, 139, 68, 36, 24, 73, 137, 67, 56, 72, 255, 3, 91, 195]
+    var addr = _wl_stub_page + _wl_stub_used
+    var i = 0
+    while i < len(stub):
+        var b = stub[i]
+        if i >= 3 and i < 11:
+            b = (slot >> (8 * (i - 3))) & 255
+        if i == 17:
+            b = capacity
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(addr + i), b)
+        i = i + 1
+    _wl_stub_used = _wl_stub_used + 128
+    return addr
+
+dfn _wl_make_slot(capacity: Int) -> Int:
+    var p = _wl_zero(16 + capacity * 64)
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = @pbits(p)
+    return bits
+
+dfn _wl_slot_count(slot: Int) -> Int:
+    var n = 0
+    [unlock-memory-partial]:
+        n = @load_u64(@pfrombits(slot))
+    return n
+
+// argument `arg` (0=rdi data, 1=proxy, 2..7=event args) of record i
+dfn _wl_slot_arg(slot: Int, i: Int, arg: Int) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @load_u64(@pfrombits(slot + 16 + i * 64 + arg * 8))
+    return v
+
+// Safe between dispatches (single thread): a fully drained slot
+// restarts at zero, so long-running input never fills its ring.
+dfn _wl_slot_reset(slot: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u64(@pfrombits(slot), 0)
+
+// Event integer arguments arrive in registers with unspecified
+// upper bits; mask to 32 bits and sign-extend.
+dfn _wl_i32(v: Int) -> Int:
+    var x = v & 4294967295
+    if x >= 2147483648:
+        x = x - 4294967296
+    return x
+
+// wl_fixed_t is signed 24.8 fixed point.
+dfn _wl_fixed(v: Int) -> Float:
+    return float(_wl_i32(v)) / 256.0
+
+dfn _wl_push_event(w: WlWindow, kind: Int, code: Int, state: Int, time: Int, serial: Int, x: Float, y: Float) -> Unit:
+    push(w.ev_kind, kind)
+    push(w.ev_code, code)
+    push(w.ev_state, state)
+    push(w.ev_time, time)
+    push(w.ev_serial, serial)
+    push(w.ev_x, x)
+    push(w.ev_y, y)
+    push(w.ev_keysym, 0)
+    push(w.ev_text, "")
+
+dfn _wl_listener(stubs: [Int]) -> Ptr:
+    var arr = _wl_zero(8 * len(stubs))
+    var i = 0
+    while i < len(stubs):
+        _wl_w64(arr, 8 * i, stubs[i])
+        i = i + 1
+    return arr
+
+// ---- xdg-shell interface descriptors, built by hand ----
+// wl_message {name, signature, types} = 24B
+// wl_interface {name, version, method_count, methods, event_count,
+//               events} = 40B
+dfn _wl_types(ifaces: [Int]) -> Ptr:
+    var arr = _wl_zero(8 * len(ifaces) + 8)
+    var i = 0
+    while i < len(ifaces):
+        _wl_w64(arr, 8 * i, ifaces[i])
+        i = i + 1
+    return arr
+
+dfn _wl_message(name: Str, signature: Str, types: Ptr) -> Ptr:
+    var m = _wl_zero(24)
+    [unlock-memory-partial]:
+        _wl_w64(m, 0, @pbits(_wl_cstr(name)))
+        _wl_w64(m, 8, @pbits(_wl_cstr(signature)))
+        _wl_w64(m, 16, @pbits(types))
+    return m
+
+dfn _wl_interface(name: Str, version: Int, methods: [Ptr], events: [Ptr]) -> Int:
+    var iface = _wl_zero(40)
+    var method_arr = _wl_zero(24 * len(methods) + 24)
+    var event_arr = _wl_zero(24 * len(events) + 24)
+    var i = 0
+    while i < len(methods):
+        var src = 0
+        [unlock-memory-partial]:
+            src = @pbits(methods[i])
+        var j = 0
+        while j < 24:
+            var b = 0
+            [unlock-memory-partial]:
+                b = @load_u8(@pfrombits(src + j))
+                @store_u8(@pfrombits(@pbits(method_arr) + 24 * i + j), b)
+            j = j + 1
+        i = i + 1
+    i = 0
+    while i < len(events):
+        var src2 = 0
+        [unlock-memory-partial]:
+            src2 = @pbits(events[i])
+        var k = 0
+        while k < 24:
+            var b2 = 0
+            [unlock-memory-partial]:
+                b2 = @load_u8(@pfrombits(src2 + k))
+                @store_u8(@pfrombits(@pbits(event_arr) + 24 * i + k), b2)
+            k = k + 1
+        i = i + 1
+    [unlock-memory-partial]:
+        _wl_w64(iface, 0, @pbits(_wl_cstr(name)))
+    _wl_w32(iface, 8, version)
+    _wl_w32(iface, 12, len(methods))
+    [unlock-memory-partial]:
+        _wl_w64(iface, 16, @pbits(method_arr))
+    _wl_w32(iface, 24, len(events))
+    [unlock-memory-partial]:
+        _wl_w64(iface, 32, @pbits(event_arr))
+        return @pbits(iface)
+    return 0
+
+// Marshal one request. `iface`/`version` describe a new_id result
+// (0 for plain requests); a/b/c are the request arguments in order.
+dfn _wl_marshal(w: WlWindow, proxy: Int, opcode: Int, iface: Int, version: Int, a: Int, b: Int, c: Int, d: Int) -> Int:
+    var rc = 0
+    [unlock-memory-partial]:
+        rc = @call_ptr(@pfrombits(w.s_marshal), proxy, opcode, iface, version, 0, a, b, c, d)
+    return rc
+
+dfn _wl_blank(width: Int, height: Int) -> WlWindow:
+    return WlWindow(0, 0, 0, 0, 0, 0, 0, width, height, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), make_array(0, 0.0),
+        0, 0, false, 0, 0 - 1, 0.0, 0.0, make_array(0, 0),
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, "", false, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        make_array(0, 0), make_array(0, ""), 0, 0, 0, 0, 0)
+
+dfn wl_open(width: Int, height: Int, title: Str) -> WlWindow:
+    var w = _wl_blank(width, height)
+    var lib = @dlopen("libwayland-client.so.0")
+    var lib_bits = 0
+    [unlock-memory-partial]:
+        lib_bits = @pbits(lib)
+    if lib_bits == 0:
+        return w
+    var s_connect = _wl_sym(lib, "wl_display_connect")
+    w.s_marshal = _wl_sym(lib, "wl_proxy_marshal_flags")
+    w.s_add_listener = _wl_sym(lib, "wl_proxy_add_listener")
+    w.s_roundtrip = _wl_sym(lib, "wl_display_roundtrip")
+    w.s_dispatch_pending = _wl_sym(lib, "wl_display_dispatch_pending")
+    w.s_prepare_read = _wl_sym(lib, "wl_display_prepare_read")
+    w.s_read_events = _wl_sym(lib, "wl_display_read_events")
+    w.s_cancel_read = _wl_sym(lib, "wl_display_cancel_read")
+    w.s_get_fd = _wl_sym(lib, "wl_display_get_fd")
+    w.s_flush = _wl_sym(lib, "wl_display_flush")
+    w.s_disconnect = _wl_sym(lib, "wl_display_disconnect")
+    w.s_proxy_destroy = _wl_sym(lib, "wl_proxy_destroy")
+    var iface_registry = _wl_sym(lib, "wl_registry_interface")
+    var iface_compositor = _wl_sym(lib, "wl_compositor_interface")
+    var iface_surface = _wl_sym(lib, "wl_surface_interface")
+    var iface_seat = _wl_sym(lib, "wl_seat_interface")
+    var iface_output = _wl_sym(lib, "wl_output_interface")
+    w.iface_pointer = _wl_sym(lib, "wl_pointer_interface")
+    w.iface_keyboard = _wl_sym(lib, "wl_keyboard_interface")
+    w.iface_touch = _wl_sym(lib, "wl_touch_interface")
+    var libc = @dlopen("libc.so.6")
+    w.s_close = _wl_sym(libc, "close")
+    w.s_mmap = _wl_sym(libc, "mmap")
+    w.s_munmap = _wl_sym(libc, "munmap")
+    w.s_lseek = _wl_sym(libc, "lseek")
+    w.s_memcpy = _wl_sym(libc, "memcpy")
+    w.s_poll_fd = _wl_sym(libc, "poll")
+    _wl_xkb_load(w)
+    if s_connect == 0 or w.s_marshal == 0 or iface_registry == 0:
+        return w
+    [unlock-memory-partial]:
+        w.display = @call_ptr(@pfrombits(s_connect), 0)
+    if w.display == 0:
+        return w
+    // xdg-shell descriptors (version 1 surface: ping/pong, configure,
+    // close -- everything this host consumes)
+    var iface_toplevel = _wl_interface("xdg_toplevel", 1,
+        [_wl_message("destroy", "", _wl_types(make_array(0, 0))),
+         _wl_message("set_parent", "?o", _wl_types([0])),
+         _wl_message("set_title", "s", _wl_types([0])),
+         _wl_message("set_app_id", "s", _wl_types([0])),
+         _wl_message("show_window_menu", "ouii", _wl_types([iface_seat, 0, 0, 0])),
+         _wl_message("move", "ou", _wl_types([iface_seat, 0])),
+         _wl_message("resize", "ouu", _wl_types([iface_seat, 0, 0])),
+         _wl_message("set_max_size", "ii", _wl_types([0, 0])),
+         _wl_message("set_min_size", "ii", _wl_types([0, 0])),
+         _wl_message("set_maximized", "", _wl_types(make_array(0, 0))),
+         _wl_message("unset_maximized", "", _wl_types(make_array(0, 0))),
+         _wl_message("set_fullscreen", "?o", _wl_types([iface_output])),
+         _wl_message("unset_fullscreen", "", _wl_types(make_array(0, 0))),
+         _wl_message("set_minimized", "", _wl_types(make_array(0, 0)))],
+        [_wl_message("configure", "iia", _wl_types([0, 0, 0])),
+         _wl_message("close", "", _wl_types(make_array(0, 0)))])
+    var iface_xdg_surface = _wl_interface("xdg_surface", 1,
+        [_wl_message("destroy", "", _wl_types(make_array(0, 0))),
+         _wl_message("get_toplevel", "n", _wl_types([iface_toplevel])),
+         _wl_message("get_popup", "n?oo", _wl_types([0, 0, 0])),
+         _wl_message("set_window_geometry", "iiii", _wl_types([0, 0, 0, 0])),
+         _wl_message("ack_configure", "u", _wl_types([0]))],
+        [_wl_message("configure", "u", _wl_types([0]))])
+    var iface_wm_base = _wl_interface("xdg_wm_base", 1,
+        [_wl_message("destroy", "", _wl_types(make_array(0, 0))),
+         _wl_message("create_positioner", "n", _wl_types([0])),
+         _wl_message("get_xdg_surface", "no", _wl_types([iface_xdg_surface, iface_surface])),
+         _wl_message("pong", "u", _wl_types([0]))],
+        [_wl_message("ping", "u", _wl_types([0]))])
+    // event slots + trampolines
+    w.slot_registry = _wl_make_slot(64)
+    w.slot_global_remove = _wl_make_slot(16)
+    w.slot_ping = _wl_make_slot(16)
+    w.slot_xdg_configure = _wl_make_slot(16)
+    w.slot_toplevel_configure = _wl_make_slot(16)
+    w.slot_toplevel_close = _wl_make_slot(16)
+    w.slot_seat_caps = _wl_make_slot(16)
+    w.slot_ptr_enter = _wl_make_slot(16)
+    w.slot_ptr_leave = _wl_make_slot(16)
+    w.slot_ptr_motion = _wl_make_slot(64)
+    w.slot_ptr_button = _wl_make_slot(32)
+    w.slot_ptr_axis = _wl_make_slot(32)
+    w.slot_kbd_keymap = _wl_make_slot(4)
+    w.slot_kbd_enter = _wl_make_slot(16)
+    w.slot_kbd_leave = _wl_make_slot(16)
+    w.slot_kbd_key = _wl_make_slot(64)
+    w.slot_kbd_modifiers = _wl_make_slot(16)
+    w.slot_kbd_repeat = _wl_make_slot(4)
+    w.slot_touch_down = _wl_make_slot(32)
+    w.slot_touch_up = _wl_make_slot(32)
+    w.slot_touch_motion = _wl_make_slot(64)
+    w.slot_touch_frame = _wl_make_slot(32)
+    w.slot_touch_cancel = _wl_make_slot(8)
+    w.slot_touch_shape = _wl_make_slot(32)
+    w.slot_touch_orientation = _wl_make_slot(32)
+    w.slot_ignore = _wl_make_slot(64)
+    w.stub_ignore = _wl_make_trampoline(w.slot_ignore, 64)
+    var stub_global = _wl_make_trampoline(w.slot_registry, 64)
+    var stub_global_remove = _wl_make_trampoline(w.slot_global_remove, 16)
+    var stub_ping = _wl_make_trampoline(w.slot_ping, 16)
+    var stub_xdg_configure = _wl_make_trampoline(w.slot_xdg_configure, 16)
+    var stub_toplevel_configure = _wl_make_trampoline(w.slot_toplevel_configure, 16)
+    var stub_toplevel_close = _wl_make_trampoline(w.slot_toplevel_close, 16)
+    if stub_global == 0 or stub_ping == 0:
+        w.display = 0
+        return w
+    // wl_display.get_registry (opcode 1)
+    w.registry = _wl_marshal(w, w.display, 1, iface_registry, 1, 0, 0, 0, 0)
+    if w.registry == 0:
+        w.display = 0
+        return w
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(w.s_add_listener), w.registry, _wl_listener([stub_global, stub_global_remove]), 0)
+        @call_ptr(@pfrombits(w.s_roundtrip), w.display)
+    var compositor_name = 0
+    var compositor_version = 0
+    var wm_base_name = 0
+    var seat_name = 0
+    var seat_version = 0
+    var i = 0
+    var nglobals = _wl_slot_count(w.slot_registry)
+    w.globals_seen = nglobals
+    while i < nglobals:
+        var gname = _wl_slot_arg(w.slot_registry, i, 2)
+        var giface = _wl_str_at(_wl_slot_arg(w.slot_registry, i, 3))
+        var gversion = _wl_slot_arg(w.slot_registry, i, 4)
+        if giface == "wl_compositor":
+            compositor_name = gname
+            compositor_version = gversion
+        if giface == "xdg_wm_base":
+            wm_base_name = gname
+        if giface == "wl_seat" and seat_name == 0:
+            seat_name = gname
+            seat_version = gversion
+        i = i + 1
+    if compositor_name == 0 or wm_base_name == 0:
+        w.display = 0
+        return w
+    if compositor_version > 4:
+        compositor_version = 4
+    // wl_registry.bind (opcode 0, "usun")
+    var comp_name_ptr = 0
+    var wm_name_ptr = 0
+    [unlock-memory-partial]:
+        comp_name_ptr = @pbits(_wl_cstr("wl_compositor"))
+        wm_name_ptr = @pbits(_wl_cstr("xdg_wm_base"))
+    w.compositor = _wl_marshal(w, w.registry, 0, iface_compositor, compositor_version, compositor_name, comp_name_ptr, compositor_version, 0)
+    w.wm_base = _wl_marshal(w, w.registry, 0, iface_wm_base, 1, wm_base_name, wm_name_ptr, 1, 0)
+    if w.compositor == 0 or w.wm_base == 0:
+        w.display = 0
+        return w
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(w.s_add_listener), w.wm_base, _wl_listener([stub_ping]), 0)
+    // wl_seat (optional): bind before the surface exists so the
+    // first pointer/keyboard enter events are not missed. Cap at
+    // version 7 (pointer axis_value120); listener arrays below
+    // cover every event up to that version, extras never fire on
+    // older compositors.
+    if seat_name != 0 and iface_seat != 0:
+        if seat_version > 7:
+            seat_version = 7
+        if seat_version < 1:
+            seat_version = 1
+        w.seat_version = seat_version
+        var seat_name_ptr = 0
+        [unlock-memory-partial]:
+            seat_name_ptr = @pbits(_wl_cstr("wl_seat"))
+        w.seat = _wl_marshal(w, w.registry, 0, iface_seat, seat_version, seat_name, seat_name_ptr, seat_version, 0)
+        if w.seat != 0:
+            var stub_caps = _wl_make_trampoline(w.slot_seat_caps, 16)
+            [unlock-memory-partial]:
+                // capabilities, name (ignored)
+                @call_ptr(@pfrombits(w.s_add_listener), w.seat, _wl_listener([stub_caps, w.stub_ignore]), 0)
+                @call_ptr(@pfrombits(w.s_roundtrip), w.display)
+            wl_poll(w)
+    // wl_compositor.create_surface (opcode 0)
+    w.surface = _wl_marshal(w, w.compositor, 0, iface_surface, compositor_version, 0, 0, 0, 0)
+    // xdg_wm_base.get_xdg_surface (opcode 2)
+    w.xdg_surface = _wl_marshal(w, w.wm_base, 2, iface_xdg_surface, 1, 0, w.surface, 0, 0)
+    if w.surface == 0 or w.xdg_surface == 0:
+        w.display = 0
+        return w
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(w.s_add_listener), w.xdg_surface, _wl_listener([stub_xdg_configure]), 0)
+    // xdg_surface.get_toplevel (opcode 1)
+    w.toplevel = _wl_marshal(w, w.xdg_surface, 1, iface_toplevel, 1, 0, 0, 0, 0)
+    if w.toplevel == 0:
+        w.display = 0
+        return w
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(w.s_add_listener), w.toplevel, _wl_listener([stub_toplevel_configure, stub_toplevel_close]), 0)
+    var title_ptr = 0
+    var app_ptr = 0
+    [unlock-memory-partial]:
+        title_ptr = @pbits(_wl_cstr(title))
+        app_ptr = @pbits(_wl_cstr("velocodex.velo-ui"))
+    // xdg_toplevel.set_title (2), set_app_id (3); wl_surface.commit (6)
+    _wl_marshal(w, w.toplevel, 2, 0, 1, title_ptr, 0, 0, 0)
+    _wl_marshal(w, w.toplevel, 3, 0, 1, app_ptr, 0, 0, 0)
+    _wl_marshal(w, w.surface, 6, 0, compositor_version, 0, 0, 0, 0)
+    // wait for the first configure and ack it
+    var tries = 0
+    while not w.configured and tries < 50:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(w.s_roundtrip), w.display)
+        wl_poll(w)
+        tries = tries + 1
+    return w
+
+
+// ---- xkb keysym translation (libxkbcommon, optional) ----
+// The compositor sends the keymap as an fd; it is mmap'd, parsed
+// once, and the state tracks the modifiers events. Translation
+// is evdev code + 8 (the xkb keycode offset). Missing library or
+// an unparseable keymap leaves keysym 0 / text "" (fail-closed),
+// never a panic.
+dfn _wl_xkb_load(w: WlWindow) -> Unit:
+    var lib = @dlopen("libxkbcommon.so.0")
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = @pbits(lib)
+    if bits == 0:
+        return
+    w.s_xkb_ctx_new = _wl_sym(lib, "xkb_context_new")
+    w.s_xkb_keymap_str = _wl_sym(lib, "xkb_keymap_new_from_string")
+    w.s_xkb_state_new = _wl_sym(lib, "xkb_state_new")
+    w.s_xkb_update_mask = _wl_sym(lib, "xkb_state_update_mask")
+    w.s_xkb_one_sym = _wl_sym(lib, "xkb_state_key_get_one_sym")
+    w.s_xkb_utf8 = _wl_sym(lib, "xkb_keysym_to_utf8")
+    w.s_xkb_name = _wl_sym(lib, "xkb_keysym_get_name")
+    w.s_xkb_state_unref = _wl_sym(lib, "xkb_state_unref")
+    w.s_xkb_keymap_unref = _wl_sym(lib, "xkb_keymap_unref")
+    w.s_xkb_ctx_unref = _wl_sym(lib, "xkb_context_unref")
+
+dfn _wl_xkb_ready(w: WlWindow) -> Bool:
+    return w.s_xkb_ctx_new != 0 and w.s_xkb_keymap_str != 0 and w.s_xkb_state_new != 0 and w.s_xkb_one_sym != 0
+
+dfn _wl_xkb_clear_state(w: WlWindow) -> Unit:
+    if w.xkb_state != 0 and w.s_xkb_state_unref != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(w.s_xkb_state_unref), w.xkb_state)
+    if w.xkb_keymap != 0 and w.s_xkb_keymap_unref != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(w.s_xkb_keymap_unref), w.xkb_keymap)
+    w.xkb_state = 0
+    w.xkb_keymap = 0
+    w.keymap_ok = false
+
+// Install a keymap from its text form; false when xkbcommon is
+// missing or the keymap does not parse.
+dfn _wl_xkb_set_keymap(w: WlWindow, text_ptr: Int) -> Bool:
+    if not _wl_xkb_ready(w):
+        return false
+    if w.xkb_ctx == 0:
+        [unlock-memory-partial]:
+            w.xkb_ctx = @call_ptr(@pfrombits(w.s_xkb_ctx_new), 0)
+        if w.xkb_ctx == 0:
+            return false
+    var keymap = 0
+    [unlock-memory-partial]:
+        // XKB_KEYMAP_FORMAT_TEXT_V1 = 1
+        keymap = @call_ptr(@pfrombits(w.s_xkb_keymap_str), w.xkb_ctx, text_ptr, 1, 0)
+    if keymap == 0:
+        return false
+    var state = 0
+    [unlock-memory-partial]:
+        state = @call_ptr(@pfrombits(w.s_xkb_state_new), keymap)
+    if state == 0:
+        if w.s_xkb_keymap_unref != 0:
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(w.s_xkb_keymap_unref), keymap)
+        return false
+    _wl_xkb_clear_state(w)
+    w.xkb_keymap = keymap
+    w.xkb_state = state
+    w.keymap_ok = true
+    if w.s_xkb_update_mask != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(w.s_xkb_update_mask), w.xkb_state, w.mod_depressed, w.mod_latched, w.mod_locked, 0, 0, w.xkb_group)
+    return true
+
+dfn _wl_keysym_text(w: WlWindow, keysym: Int) -> Str:
+    if keysym == 0 or w.s_xkb_utf8 == 0:
+        return ""
+    var buf = _wl_zero(32)
+    var buf_bits = 0
+    var n = 0
+    [unlock-memory-partial]:
+        buf_bits = @pbits(buf)
+        n = @call_ptr(@pfrombits(w.s_xkb_utf8), keysym, buf_bits, 32)
+    if n <= 1:
+        return ""
+    // drop C0 controls except tab; Return/Escape/etc. are
+    // identified by their keysym, not by text input
+    var first = 0
+    [unlock-memory-partial]:
+        first = @load_u8(@pfrombits(buf_bits))
+    if first < 32 and first != 9:
+        _wl_free_bits(buf_bits)
+        return ""
+    var text = _wl_str_at(buf_bits)
+    _wl_free_bits(buf_bits)
+    return text
+
+// Translate one evdev key code against the current keymap and
+// modifier state: (keysym, utf8 text), (0, "") when unavailable.
+dfn _wl_translate(w: WlWindow, evdev_code: Int) -> (Int, Str):
+    if w.xkb_state == 0 or w.s_xkb_one_sym == 0:
+        return (0, "")
+    var keysym = 0
+    [unlock-memory-partial]:
+        keysym = @call_ptr(@pfrombits(w.s_xkb_one_sym), w.xkb_state, evdev_code + 8)
+    keysym = keysym & 4294967295
+    return (keysym, _wl_keysym_text(w, keysym))
+
+// Name of a keysym ("a", "A", "Return", "Escape", ...), "" when
+// xkbcommon is missing or the keysym is unknown.
+dfn wl_keysym_name(w: WlWindow, keysym: Int) -> Str:
+    if w.s_xkb_name == 0:
+        _wl_xkb_load(w)
+    if w.s_xkb_name == 0 or keysym == 0:
+        return ""
+    var buf = _wl_zero(64)
+    var buf_bits = 0
+    var n = 0
+    [unlock-memory-partial]:
+        buf_bits = @pbits(buf)
+        n = @call_ptr(@pfrombits(w.s_xkb_name), keysym, buf_bits, 64)
+    if n <= 0:
+        _wl_free_bits(buf_bits)
+        return ""
+    var name = _wl_str_at(buf_bits)
+    _wl_free_bits(buf_bits)
+    return name
+
+// Standalone translation against a keymap in text form, with a
+// depressed-modifier mask -- for tests and tools that have a
+// keymap but no compositor. (0, "") on any failure.
+dfn wl_translate_key(keymap_text: Str, evdev_code: Int, depressed: Int) -> (Int, Str):
+    var w = _wl_blank(0, 0)
+    _wl_xkb_load(w)
+    var text_ptr = 0
+    [unlock-memory-partial]:
+        text_ptr = @pbits(_wl_cstr(keymap_text))
+    var result = (0, "")
+    if _wl_xkb_set_keymap(w, text_ptr):
+        w.mod_depressed = depressed
+        if w.s_xkb_update_mask != 0:
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(w.s_xkb_update_mask), w.xkb_state, depressed, 0, 0, 0, 0, 0)
+        result = _wl_translate(w, evdev_code)
+    _wl_xkb_clear_state(w)
+    if w.xkb_ctx != 0 and w.s_xkb_ctx_unref != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(w.s_xkb_ctx_unref), w.xkb_ctx)
+    return result
+
+// Create wl_pointer / wl_keyboard / wl_touch once seat
+// capabilities allow
+// (also on later hotplug caps events). Listener order is protocol
+// order; events this host does not consume share the ignore slot.
+dfn _wl_ensure_input(w: WlWindow) -> Unit:
+    if w.seat == 0:
+        return
+    if (w.seat_caps & WL_SEAT_POINTER) != 0 and w.pointer == 0 and w.iface_pointer != 0:
+        // wl_seat.get_pointer (opcode 0)
+        w.pointer = _wl_marshal(w, w.seat, 0, w.iface_pointer, w.seat_version, 0, 0, 0, 0)
+        if w.pointer != 0:
+            var stubs = [_wl_make_trampoline(w.slot_ptr_enter, 16),
+                _wl_make_trampoline(w.slot_ptr_leave, 16),
+                _wl_make_trampoline(w.slot_ptr_motion, 64),
+                _wl_make_trampoline(w.slot_ptr_button, 32),
+                _wl_make_trampoline(w.slot_ptr_axis, 32),
+                w.stub_ignore, w.stub_ignore, w.stub_ignore,
+                w.stub_ignore, w.stub_ignore, w.stub_ignore]
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(w.s_add_listener), w.pointer, _wl_listener(stubs), 0)
+    if (w.seat_caps & WL_SEAT_KEYBOARD) != 0 and w.keyboard == 0 and w.iface_keyboard != 0:
+        // wl_seat.get_keyboard (opcode 1)
+        w.keyboard = _wl_marshal(w, w.seat, 1, w.iface_keyboard, w.seat_version, 0, 0, 0, 0)
+        if w.keyboard != 0:
+            var kstubs = [_wl_make_trampoline(w.slot_kbd_keymap, 4),
+                _wl_make_trampoline(w.slot_kbd_enter, 16),
+                _wl_make_trampoline(w.slot_kbd_leave, 16),
+                _wl_make_trampoline(w.slot_kbd_key, 64),
+                _wl_make_trampoline(w.slot_kbd_modifiers, 16),
+                _wl_make_trampoline(w.slot_kbd_repeat, 4)]
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(w.s_add_listener), w.keyboard, _wl_listener(kstubs), 0)
+    if (w.seat_caps & WL_SEAT_TOUCH) != 0 and w.touch == 0 and w.iface_touch != 0:
+        // wl_seat.get_touch (opcode 2)
+        w.touch = _wl_marshal(w, w.seat, 2, w.iface_touch, w.seat_version, 0, 0, 0, 0)
+        if w.touch != 0:
+            var tstubs = [_wl_make_trampoline(w.slot_touch_down, 32),
+                _wl_make_trampoline(w.slot_touch_up, 32),
+                _wl_make_trampoline(w.slot_touch_motion, 64),
+                _wl_make_trampoline(w.slot_touch_frame, 32),
+                _wl_make_trampoline(w.slot_touch_cancel, 8),
+                _wl_make_trampoline(w.slot_touch_shape, 32),
+                _wl_make_trampoline(w.slot_touch_orientation, 32)]
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(w.s_add_listener), w.touch, _wl_listener(tstubs), 0)
+
+// Normalize recorded seat/pointer/keyboard events into the queue
+// and update the tracked input state on the window.
+dfn _wl_drain_input(w: WlWindow) -> Unit:
+    var n = _wl_slot_count(w.slot_seat_caps)
+    while w.seen_seat_caps < n:
+        w.seat_caps = _wl_i32(_wl_slot_arg(w.slot_seat_caps, w.seen_seat_caps, 2))
+        _wl_push_event(w, WL_EV_SEAT_CAPS, w.seat_caps, 0, 0, 0, 0.0, 0.0)
+        w.seen_seat_caps = w.seen_seat_caps + 1
+    if w.seen_seat_caps == n and n > 0:
+        _wl_slot_reset(w.slot_seat_caps)
+        w.seen_seat_caps = 0
+    _wl_ensure_input(w)
+    n = _wl_slot_count(w.slot_ptr_enter)
+    while w.seen_ptr_enter < n:
+        if _wl_slot_arg(w.slot_ptr_enter, w.seen_ptr_enter, 3) == w.surface:
+            w.pointer_focus = true
+            w.pointer_x = _wl_fixed(_wl_slot_arg(w.slot_ptr_enter, w.seen_ptr_enter, 4))
+            w.pointer_y = _wl_fixed(_wl_slot_arg(w.slot_ptr_enter, w.seen_ptr_enter, 5))
+            _wl_push_event(w, WL_EV_POINTER_ENTER, 0, 0, 0, _wl_i32(_wl_slot_arg(w.slot_ptr_enter, w.seen_ptr_enter, 2)), w.pointer_x, w.pointer_y)
+        w.seen_ptr_enter = w.seen_ptr_enter + 1
+    if w.seen_ptr_enter == n and n > 0:
+        _wl_slot_reset(w.slot_ptr_enter)
+        w.seen_ptr_enter = 0
+    n = _wl_slot_count(w.slot_ptr_leave)
+    while w.seen_ptr_leave < n:
+        if _wl_slot_arg(w.slot_ptr_leave, w.seen_ptr_leave, 3) == w.surface:
+            w.pointer_focus = false
+            w.buttons = 0
+            _wl_push_event(w, WL_EV_POINTER_LEAVE, 0, 0, 0, _wl_i32(_wl_slot_arg(w.slot_ptr_leave, w.seen_ptr_leave, 2)), w.pointer_x, w.pointer_y)
+        w.seen_ptr_leave = w.seen_ptr_leave + 1
+    if w.seen_ptr_leave == n and n > 0:
+        _wl_slot_reset(w.slot_ptr_leave)
+        w.seen_ptr_leave = 0
+    n = _wl_slot_count(w.slot_ptr_motion)
+    while w.seen_ptr_motion < n:
+        w.pointer_x = _wl_fixed(_wl_slot_arg(w.slot_ptr_motion, w.seen_ptr_motion, 3))
+        w.pointer_y = _wl_fixed(_wl_slot_arg(w.slot_ptr_motion, w.seen_ptr_motion, 4))
+        _wl_push_event(w, WL_EV_POINTER_MOTION, 0, 0, _wl_i32(_wl_slot_arg(w.slot_ptr_motion, w.seen_ptr_motion, 2)), 0, w.pointer_x, w.pointer_y)
+        w.seen_ptr_motion = w.seen_ptr_motion + 1
+    if w.seen_ptr_motion == n and n > 0:
+        _wl_slot_reset(w.slot_ptr_motion)
+        w.seen_ptr_motion = 0
+    n = _wl_slot_count(w.slot_ptr_button)
+    while w.seen_ptr_button < n:
+        var btn = _wl_i32(_wl_slot_arg(w.slot_ptr_button, w.seen_ptr_button, 4))
+        var bstate = _wl_i32(_wl_slot_arg(w.slot_ptr_button, w.seen_ptr_button, 5))
+        var bit = btn - WL_BTN_LEFT
+        if bit >= 0 and bit < 8:
+            if bstate == WL_PRESSED:
+                w.buttons = w.buttons | (1 << bit)
+            else:
+                w.buttons = w.buttons & (0 - 1 - (1 << bit))
+        _wl_push_event(w, WL_EV_POINTER_BUTTON, btn, bstate, _wl_i32(_wl_slot_arg(w.slot_ptr_button, w.seen_ptr_button, 3)), _wl_i32(_wl_slot_arg(w.slot_ptr_button, w.seen_ptr_button, 2)), w.pointer_x, w.pointer_y)
+        w.seen_ptr_button = w.seen_ptr_button + 1
+    if w.seen_ptr_button == n and n > 0:
+        _wl_slot_reset(w.slot_ptr_button)
+        w.seen_ptr_button = 0
+    n = _wl_slot_count(w.slot_ptr_axis)
+    while w.seen_ptr_axis < n:
+        var axis = _wl_i32(_wl_slot_arg(w.slot_ptr_axis, w.seen_ptr_axis, 3))
+        var aval = _wl_fixed(_wl_slot_arg(w.slot_ptr_axis, w.seen_ptr_axis, 4))
+        _wl_push_event(w, WL_EV_POINTER_AXIS, axis, 0, _wl_i32(_wl_slot_arg(w.slot_ptr_axis, w.seen_ptr_axis, 2)), 0, aval, 0.0)
+        w.seen_ptr_axis = w.seen_ptr_axis + 1
+    if w.seen_ptr_axis == n and n > 0:
+        _wl_slot_reset(w.slot_ptr_axis)
+        w.seen_ptr_axis = 0
+    // touch: down/motion/up/shape/orientation, then frame/cancel
+    n = _wl_slot_count(w.slot_touch_down)
+    while w.seen_touch_down < n:
+        if _wl_slot_arg(w.slot_touch_down, w.seen_touch_down, 4) == w.surface:
+            var tid = _wl_i32(_wl_slot_arg(w.slot_touch_down, w.seen_touch_down, 5))
+            w.touch_focus = true
+            w.touch_last_id = tid
+            w.touch_x = _wl_fixed(_wl_slot_arg(w.slot_touch_down, w.seen_touch_down, 6))
+            w.touch_y = _wl_fixed(_wl_slot_arg(w.slot_touch_down, w.seen_touch_down, 7))
+            var known = false
+            var ti = 0
+            while ti < len(w.touch_ids):
+                if w.touch_ids[ti] == tid:
+                    known = true
+                ti = ti + 1
+            if not known:
+                push(w.touch_ids, tid)
+            w.touch_active = len(w.touch_ids)
+            _wl_push_event(w, WL_EV_TOUCH_DOWN, tid, WL_PRESSED, _wl_i32(_wl_slot_arg(w.slot_touch_down, w.seen_touch_down, 3)), _wl_i32(_wl_slot_arg(w.slot_touch_down, w.seen_touch_down, 2)), w.touch_x, w.touch_y)
+        w.seen_touch_down = w.seen_touch_down + 1
+    if w.seen_touch_down == n and n > 0:
+        _wl_slot_reset(w.slot_touch_down)
+        w.seen_touch_down = 0
+    n = _wl_slot_count(w.slot_touch_motion)
+    while w.seen_touch_motion < n:
+        var mid = _wl_i32(_wl_slot_arg(w.slot_touch_motion, w.seen_touch_motion, 3))
+        w.touch_last_id = mid
+        w.touch_x = _wl_fixed(_wl_slot_arg(w.slot_touch_motion, w.seen_touch_motion, 4))
+        w.touch_y = _wl_fixed(_wl_slot_arg(w.slot_touch_motion, w.seen_touch_motion, 5))
+        _wl_push_event(w, WL_EV_TOUCH_MOTION, mid, WL_PRESSED, _wl_i32(_wl_slot_arg(w.slot_touch_motion, w.seen_touch_motion, 2)), 0, w.touch_x, w.touch_y)
+        w.seen_touch_motion = w.seen_touch_motion + 1
+    if w.seen_touch_motion == n and n > 0:
+        _wl_slot_reset(w.slot_touch_motion)
+        w.seen_touch_motion = 0
+    n = _wl_slot_count(w.slot_touch_up)
+    while w.seen_touch_up < n:
+        var uid = _wl_i32(_wl_slot_arg(w.slot_touch_up, w.seen_touch_up, 4))
+        w.touch_last_id = uid
+        var kept = make_array(0, 0)
+        var ui = 0
+        while ui < len(w.touch_ids):
+            if w.touch_ids[ui] != uid:
+                push(kept, w.touch_ids[ui])
+            ui = ui + 1
+        w.touch_ids = kept
+        w.touch_active = len(w.touch_ids)
+        if w.touch_active == 0:
+            w.touch_focus = false
+        _wl_push_event(w, WL_EV_TOUCH_UP, uid, WL_RELEASED, _wl_i32(_wl_slot_arg(w.slot_touch_up, w.seen_touch_up, 3)), _wl_i32(_wl_slot_arg(w.slot_touch_up, w.seen_touch_up, 2)), w.touch_x, w.touch_y)
+        w.seen_touch_up = w.seen_touch_up + 1
+    if w.seen_touch_up == n and n > 0:
+        _wl_slot_reset(w.slot_touch_up)
+        w.seen_touch_up = 0
+    n = _wl_slot_count(w.slot_touch_shape)
+    while w.seen_touch_shape < n:
+        _wl_push_event(w, WL_EV_TOUCH_SHAPE, _wl_i32(_wl_slot_arg(w.slot_touch_shape, w.seen_touch_shape, 2)), 0, 0, 0, _wl_fixed(_wl_slot_arg(w.slot_touch_shape, w.seen_touch_shape, 3)), _wl_fixed(_wl_slot_arg(w.slot_touch_shape, w.seen_touch_shape, 4)))
+        w.seen_touch_shape = w.seen_touch_shape + 1
+    if w.seen_touch_shape == n and n > 0:
+        _wl_slot_reset(w.slot_touch_shape)
+        w.seen_touch_shape = 0
+    n = _wl_slot_count(w.slot_touch_orientation)
+    while w.seen_touch_orientation < n:
+        _wl_push_event(w, WL_EV_TOUCH_ORIENTATION, _wl_i32(_wl_slot_arg(w.slot_touch_orientation, w.seen_touch_orientation, 2)), 0, 0, 0, _wl_fixed(_wl_slot_arg(w.slot_touch_orientation, w.seen_touch_orientation, 3)), 0.0)
+        w.seen_touch_orientation = w.seen_touch_orientation + 1
+    if w.seen_touch_orientation == n and n > 0:
+        _wl_slot_reset(w.slot_touch_orientation)
+        w.seen_touch_orientation = 0
+    n = _wl_slot_count(w.slot_touch_frame)
+    while w.seen_touch_frame < n:
+        _wl_push_event(w, WL_EV_TOUCH_FRAME, w.touch_active, 0, 0, 0, w.touch_x, w.touch_y)
+        w.seen_touch_frame = w.seen_touch_frame + 1
+    if w.seen_touch_frame == n and n > 0:
+        _wl_slot_reset(w.slot_touch_frame)
+        w.seen_touch_frame = 0
+    n = _wl_slot_count(w.slot_touch_cancel)
+    while w.seen_touch_cancel < n:
+        w.touch_ids = make_array(0, 0)
+        w.touch_active = 0
+        w.touch_focus = false
+        _wl_push_event(w, WL_EV_TOUCH_CANCEL, 0, WL_RELEASED, 0, 0, w.touch_x, w.touch_y)
+        w.seen_touch_cancel = w.seen_touch_cancel + 1
+    if w.seen_touch_cancel == n and n > 0:
+        _wl_slot_reset(w.slot_touch_cancel)
+        w.seen_touch_cancel = 0
+    n = _wl_slot_count(w.slot_kbd_keymap)
+    while w.seen_kbd_keymap < n:
+        w.keymap_format = _wl_i32(_wl_slot_arg(w.slot_kbd_keymap, w.seen_kbd_keymap, 2))
+        var fd = _wl_i32(_wl_slot_arg(w.slot_kbd_keymap, w.seen_kbd_keymap, 3))
+        var fd_size = _wl_i32(_wl_slot_arg(w.slot_kbd_keymap, w.seen_kbd_keymap, 4))
+        // format 1 = xkb text keymap in the fd; format 0 = none.
+        // The fd is always closed, parsed or not.
+        if fd >= 0 and w.keymap_format == 1 and fd_size > 0 and w.s_mmap != 0 and w.s_memcpy != 0:
+            var mapped = 0
+            [unlock-memory-partial]:
+                // PROT_READ, MAP_PRIVATE
+                mapped = @call_ptr(@pfrombits(w.s_mmap), 0, fd_size, 1, 2, fd, 0)
+            if mapped != 0 and mapped != 0 - 1:
+                var copy = _wl_zero(fd_size + 1)
+                var copy_bits = 0
+                [unlock-memory-partial]:
+                    copy_bits = @pbits(copy)
+                    @call_ptr(@pfrombits(w.s_memcpy), copy_bits, mapped, fd_size)
+                _wl_xkb_set_keymap(w, copy_bits)
+                _wl_free_bits(copy_bits)
+                if w.s_munmap != 0:
+                    [unlock-memory-partial]:
+                        @call_ptr(@pfrombits(w.s_munmap), mapped, fd_size)
+        if w.keymap_format == 0:
+            _wl_xkb_clear_state(w)
+        if fd >= 0 and w.s_close != 0:
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(w.s_close), fd)
+        w.seen_kbd_keymap = w.seen_kbd_keymap + 1
+    if w.seen_kbd_keymap == n and n > 0:
+        _wl_slot_reset(w.slot_kbd_keymap)
+        w.seen_kbd_keymap = 0
+    n = _wl_slot_count(w.slot_kbd_enter)
+    while w.seen_kbd_enter < n:
+        if _wl_slot_arg(w.slot_kbd_enter, w.seen_kbd_enter, 3) == w.surface:
+            w.keyboard_focus = true
+            _wl_push_event(w, WL_EV_KEY_ENTER, 0, 0, 0, _wl_i32(_wl_slot_arg(w.slot_kbd_enter, w.seen_kbd_enter, 2)), 0.0, 0.0)
+        w.seen_kbd_enter = w.seen_kbd_enter + 1
+    if w.seen_kbd_enter == n and n > 0:
+        _wl_slot_reset(w.slot_kbd_enter)
+        w.seen_kbd_enter = 0
+    n = _wl_slot_count(w.slot_kbd_leave)
+    while w.seen_kbd_leave < n:
+        if _wl_slot_arg(w.slot_kbd_leave, w.seen_kbd_leave, 3) == w.surface:
+            w.keyboard_focus = false
+            _wl_push_event(w, WL_EV_KEY_LEAVE, 0, 0, 0, _wl_i32(_wl_slot_arg(w.slot_kbd_leave, w.seen_kbd_leave, 2)), 0.0, 0.0)
+        w.seen_kbd_leave = w.seen_kbd_leave + 1
+    if w.seen_kbd_leave == n and n > 0:
+        _wl_slot_reset(w.slot_kbd_leave)
+        w.seen_kbd_leave = 0
+    // modifiers and keys merged by serial, so a shift press and
+    // the key after it in the same batch translate correctly
+    var n_mod = _wl_slot_count(w.slot_kbd_modifiers)
+    var n_key = _wl_slot_count(w.slot_kbd_key)
+    while w.seen_kbd_modifiers < n_mod or w.seen_kbd_key < n_key:
+        var take_mod = false
+        if w.seen_kbd_key >= n_key:
+            take_mod = true
+        else:
+            if w.seen_kbd_modifiers < n_mod:
+                var mod_serial = _wl_i32(_wl_slot_arg(w.slot_kbd_modifiers, w.seen_kbd_modifiers, 2))
+                var key_serial = _wl_i32(_wl_slot_arg(w.slot_kbd_key, w.seen_kbd_key, 2))
+                if mod_serial <= key_serial:
+                    take_mod = true
+        if take_mod:
+            // group is the first stack argument (recorded by the
+            // 8-argument trampoline)
+            w.xkb_group = _wl_i32(_wl_slot_arg(w.slot_kbd_modifiers, w.seen_kbd_modifiers, 6))
+            w.mod_depressed = _wl_i32(_wl_slot_arg(w.slot_kbd_modifiers, w.seen_kbd_modifiers, 3))
+            w.mod_latched = _wl_i32(_wl_slot_arg(w.slot_kbd_modifiers, w.seen_kbd_modifiers, 4))
+            w.mod_locked = _wl_i32(_wl_slot_arg(w.slot_kbd_modifiers, w.seen_kbd_modifiers, 5))
+            if w.xkb_state != 0 and w.s_xkb_update_mask != 0:
+                [unlock-memory-partial]:
+                    @call_ptr(@pfrombits(w.s_xkb_update_mask), w.xkb_state, w.mod_depressed, w.mod_latched, w.mod_locked, 0, 0, w.xkb_group)
+            _wl_push_event(w, WL_EV_MODIFIERS, w.mod_depressed, w.mod_latched, w.mod_locked, _wl_i32(_wl_slot_arg(w.slot_kbd_modifiers, w.seen_kbd_modifiers, 2)), float(w.xkb_group), 0.0)
+            w.seen_kbd_modifiers = w.seen_kbd_modifiers + 1
+        else:
+            w.last_key = _wl_i32(_wl_slot_arg(w.slot_kbd_key, w.seen_kbd_key, 4))
+            w.last_key_state = _wl_i32(_wl_slot_arg(w.slot_kbd_key, w.seen_kbd_key, 5))
+            var (keysym, key_text) = _wl_translate(w, w.last_key)
+            w.last_keysym = keysym
+            w.last_text = key_text
+            _wl_push_event(w, WL_EV_KEY, w.last_key, w.last_key_state, _wl_i32(_wl_slot_arg(w.slot_kbd_key, w.seen_kbd_key, 3)), _wl_i32(_wl_slot_arg(w.slot_kbd_key, w.seen_kbd_key, 2)), 0.0, 0.0)
+            w.ev_keysym[len(w.ev_keysym) - 1] = keysym
+            w.ev_text[len(w.ev_text) - 1] = key_text
+            w.seen_kbd_key = w.seen_kbd_key + 1
+    if w.seen_kbd_modifiers == n_mod and n_mod > 0:
+        _wl_slot_reset(w.slot_kbd_modifiers)
+        w.seen_kbd_modifiers = 0
+    if w.seen_kbd_key == n_key and n_key > 0:
+        _wl_slot_reset(w.slot_kbd_key)
+        w.seen_kbd_key = 0
+    n = _wl_slot_count(w.slot_kbd_repeat)
+    while w.seen_kbd_repeat < n:
+        w.repeat_rate = _wl_i32(_wl_slot_arg(w.slot_kbd_repeat, w.seen_kbd_repeat, 2))
+        w.repeat_delay = _wl_i32(_wl_slot_arg(w.slot_kbd_repeat, w.seen_kbd_repeat, 3))
+        w.seen_kbd_repeat = w.seen_kbd_repeat + 1
+    if w.seen_kbd_repeat == n and n > 0:
+        _wl_slot_reset(w.slot_kbd_repeat)
+        w.seen_kbd_repeat = 0
+    _wl_slot_reset(w.slot_ignore)
+
+// ---- input event queue accessors ----
+// wl_poll appends; the app reads wl_event_count events and calls
+// wl_events_clear once per frame after consuming them.
+dfn wl_event_count(w: WlWindow) -> Int:
+    return len(w.ev_kind)
+
+dfn wl_event_kind(w: WlWindow, i: Int) -> Int:
+    return w.ev_kind[i]
+
+dfn wl_event_code(w: WlWindow, i: Int) -> Int:
+    return w.ev_code[i]
+
+dfn wl_event_state(w: WlWindow, i: Int) -> Int:
+    return w.ev_state[i]
+
+dfn wl_event_time(w: WlWindow, i: Int) -> Int:
+    return w.ev_time[i]
+
+dfn wl_event_serial(w: WlWindow, i: Int) -> Int:
+    return w.ev_serial[i]
+
+dfn wl_event_x(w: WlWindow, i: Int) -> Float:
+    return w.ev_x[i]
+
+dfn wl_event_y(w: WlWindow, i: Int) -> Float:
+    return w.ev_y[i]
+
+// Key events only: xkb keysym and its UTF-8 text ("" for
+// modifiers/function keys, and for every event when no keymap
+// could be parsed). Touch events carry the point id in code.
+dfn wl_event_keysym(w: WlWindow, i: Int) -> Int:
+    return w.ev_keysym[i]
+
+dfn wl_event_text(w: WlWindow, i: Int) -> Str:
+    return w.ev_text[i]
+
+dfn wl_events_clear(w: WlWindow) -> Unit:
+    w.ev_kind = make_array(0, 0)
+    w.ev_code = make_array(0, 0)
+    w.ev_state = make_array(0, 0)
+    w.ev_time = make_array(0, 0)
+    w.ev_serial = make_array(0, 0)
+    w.ev_x = make_array(0, 0.0)
+    w.ev_y = make_array(0, 0.0)
+    w.ev_keysym = make_array(0, 0)
+    w.ev_text = make_array(0, "")
+
+// Drain recorded events: answer ping with pong, ack configure,
+// track size and close, normalize seat input into the queue.
+// Returns 0 normally, -2 when closed.
+dfn wl_poll(w: WlWindow) -> Int:
+    if w.display == 0:
+        return 0 - 2
+    // Read the socket without blocking: dispatch_pending alone
+    // never reads, so input would only arrive when something
+    // else (a Vulkan present) pumped the display.
+    if w.s_prepare_read != 0 and w.s_get_fd != 0 and w.s_poll_fd != 0:
+        var prepared = 0
+        [unlock-memory-partial]:
+            prepared = @call_ptr(@pfrombits(w.s_prepare_read), w.display)
+        if prepared == 0:
+            var fd = 0
+            [unlock-memory-partial]:
+                @call_ptr(@pfrombits(w.s_flush), w.display)
+                fd = @call_ptr(@pfrombits(w.s_get_fd), w.display)
+            var pfd = _wl_zero(8)
+            var pfd_bits = 0
+            [unlock-memory-partial]:
+                pfd_bits = @pbits(pfd)
+            _wl_w32(pfd, 0, fd)
+            var ready = 0
+            [unlock-memory-partial]:
+                @store_u16(@pfrombits(pfd_bits + 4), 1)
+                ready = @call_ptr(@pfrombits(w.s_poll_fd), pfd_bits, 1, 0)
+            var revents = 0
+            [unlock-memory-partial]:
+                revents = @load_u16(@pfrombits(pfd_bits + 6))
+            _wl_free_bits(pfd_bits)
+            if ready > 0 and (revents & 1) != 0:
+                [unlock-memory-partial]:
+                    @call_ptr(@pfrombits(w.s_read_events), w.display)
+            else:
+                [unlock-memory-partial]:
+                    @call_ptr(@pfrombits(w.s_cancel_read), w.display)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(w.s_dispatch_pending), w.display)
+    _wl_drain_input(w)
+    var nping = _wl_slot_count(w.slot_ping)
+    while w.seen_ping < nping:
+        var serial = _wl_slot_arg(w.slot_ping, w.seen_ping, 2)
+        // xdg_wm_base.pong (opcode 3)
+        _wl_marshal(w, w.wm_base, 3, 0, 1, serial, 0, 0, 0)
+        w.seen_ping = w.seen_ping + 1
+    var ntop = _wl_slot_count(w.slot_toplevel_configure)
+    while w.seen_toplevel_configure < ntop:
+        var cw = _wl_slot_arg(w.slot_toplevel_configure, w.seen_toplevel_configure, 2)
+        var ch = _wl_slot_arg(w.slot_toplevel_configure, w.seen_toplevel_configure, 3)
+        if cw > 0 and ch > 0:
+            w.width = cw
+            w.height = ch
+        w.seen_toplevel_configure = w.seen_toplevel_configure + 1
+    var nxdg = _wl_slot_count(w.slot_xdg_configure)
+    while w.seen_xdg_configure < nxdg:
+        var cserial = _wl_slot_arg(w.slot_xdg_configure, w.seen_xdg_configure, 2)
+        // xdg_surface.ack_configure (opcode 4), then commit
+        _wl_marshal(w, w.xdg_surface, 4, 0, 1, cserial, 0, 0, 0)
+        _wl_marshal(w, w.surface, 6, 0, 4, 0, 0, 0, 0)
+        w.configured = true
+        w.seen_xdg_configure = w.seen_xdg_configure + 1
+    if _wl_slot_count(w.slot_toplevel_close) > w.seen_toplevel_close:
+        w.closed = true
+        w.seen_toplevel_close = _wl_slot_count(w.slot_toplevel_close)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(w.s_flush), w.display)
+    if w.closed:
+        return 0 - 2
+    return 0
+
+dfn wl_close(w: WlWindow) -> Unit:
+    if w.display == 0:
+        return
+    // wl_pointer.release (1, seat v3+), wl_keyboard.release
+    // (0, seat v3+), wl_seat.release (3, seat v5+)
+    if w.pointer != 0 and w.seat_version >= 3:
+        _wl_marshal(w, w.pointer, 1, 0, w.seat_version, 0, 0, 0, 0)
+    if w.keyboard != 0 and w.seat_version >= 3:
+        _wl_marshal(w, w.keyboard, 0, 0, w.seat_version, 0, 0, 0, 0)
+    // wl_touch.release (0, seat v3+)
+    if w.touch != 0 and w.seat_version >= 3:
+        _wl_marshal(w, w.touch, 0, 0, w.seat_version, 0, 0, 0, 0)
+    if w.seat != 0 and w.seat_version >= 5:
+        _wl_marshal(w, w.seat, 3, 0, w.seat_version, 0, 0, 0, 0)
+    // xdg_toplevel.destroy (0), xdg_surface.destroy (0),
+    // wl_surface.destroy (0), xdg_wm_base.destroy (0)
+    _wl_marshal(w, w.toplevel, 0, 0, 1, 0, 0, 0, 0)
+    _wl_marshal(w, w.xdg_surface, 0, 0, 1, 0, 0, 0, 0)
+    _wl_marshal(w, w.surface, 0, 0, 4, 0, 0, 0, 0)
+    _wl_marshal(w, w.wm_base, 0, 0, 1, 0, 0, 0, 0)
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(w.s_flush), w.display)
+        @call_ptr(@pfrombits(w.s_disconnect), w.display)
+    w.display = 0
+    _wl_xkb_clear_state(w)
+    if w.xkb_ctx != 0 and w.s_xkb_ctx_unref != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(w.s_xkb_ctx_unref), w.xkb_ctx)
+        w.xkb_ctx = 0
