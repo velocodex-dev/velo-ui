@@ -9,7 +9,7 @@
 // library or font file gives host.ok == false and empty results,
 // never a panic.
 
-import "ui.velo"
+import "engine.velo"
 import "glyph_atlas.velo"
 
 struct TextHost:
@@ -41,6 +41,17 @@ struct TextHost:
     s_ft_set_transform: Int
     s_ft_done_face: Int
     s_ft_done_lib: Int
+    s_hb_buffer_reset: Int
+    hb_buffer: Int
+    cstr: Ptr
+    cstr_cap: Int
+    count_p: Ptr
+    sh_glyphs: [Int]
+    sh_x_advance: [Float]
+    sh_x_offset: [Float]
+    sh_y_offset: [Float]
+    sh_count: Int
+    sh_width: Float
 
 // One shaped run: glyph ids in visual order with 26.6-fixed-point
 // advances/offsets already converted to pixels (Float).
@@ -97,7 +108,7 @@ dfn _th_r64(p: Int, off: Int) -> Int:
 // Open a font file (TTF/OTF) for shaping + rasterizing.
 // host.ok is false when HarfBuzz/FreeType or the font is missing.
 dfn text_host_open(font_path: Str) -> TextHost:
-    var h = TextHost(false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    var h = TextHost(false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, @alloc(0), 0, @alloc(0), make_array(0, 0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), 0, 0.0)
     var hb = @dlopen("libharfbuzz.so.0")
     var ft = @dlopen("libfreetype.so.6")
     var hb_bits = 0
@@ -118,6 +129,7 @@ dfn text_host_open(font_path: Str) -> TextHost:
     h.s_hb_glyph_infos = _th_sym(hb, "hb_buffer_get_glyph_infos")
     h.s_hb_glyph_positions = _th_sym(hb, "hb_buffer_get_glyph_positions")
     h.s_hb_buffer_destroy = _th_sym(hb, "hb_buffer_destroy")
+    h.s_hb_buffer_reset = _th_sym(hb, "hb_buffer_reset")
     h.s_hb_font_destroy = _th_sym(hb, "hb_font_destroy")
     h.s_hb_face_destroy = _th_sym(hb, "hb_face_destroy")
     h.s_hb_blob_destroy = _th_sym(hb, "hb_blob_destroy")
@@ -174,50 +186,83 @@ dfn _th_set_size(h: TextHost, size_px: Int) -> Unit:
         @call_ptr(@pfrombits(h.s_hb_font_set_scale), h.hb_font, size_px * 64, size_px * 64)
         @call_ptr(@pfrombits(h.s_ft_set_pixel_sizes), h.ft_face, 0, size_px)
 
-// Shape one UTF-8 run at size_px. Glyphs come back in visual order
-// (RTL runs reversed by HarfBuzz), advances in pixels.
-dfn text_shape(h: TextHost, s: Str, size_px: Int) -> ShapedText:
-    var shaped = ShapedText(make_array(0, 0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), 0.0)
+// Shape one UTF-8 run at size_px into the host's reusable
+// buffers (h.sh_*), returning the advance width. Glyphs are in
+// visual order (RTL runs reversed by HarfBuzz), advances in
+// pixels. Zero allocation in steady state: the HarfBuzz buffer,
+// the C string, the count cell and the result arrays are all
+// reused -- shaping runs per text run per frame, and fresh
+// arrays/structs per run leak until OOM (measured).
+dfn _th_shape_into(h: TextHost, s: Str, size_px: Int) -> Float:
+    h.sh_count = 0
+    h.sh_width = 0.0
     if not h.ok or size_px <= 0 or len(s) == 0:
-        return shaped
+        return 0.0
     _th_set_size(h, size_px)
-    var buf = 0
-    var text = _th_cstr(s)
+    if h.cstr_cap < len(s) + 1:
+        h.cstr = _th_zero(len(s) + 1)
+        h.cstr_cap = len(s) + 1
+    var base = 0
     [unlock-memory-partial]:
-        buf = @call_ptr(@pfrombits(h.s_hb_buffer_create))
-        @call_ptr(@pfrombits(h.s_hb_buffer_add_utf8), buf, text, len(s), 0, len(s))
-        @call_ptr(@pfrombits(h.s_hb_buffer_guess), buf)
-        @call_ptr(@pfrombits(h.s_hb_shape), h.hb_font, buf, 0, 0)
-    var count_p = _th_zero(4)
+        base = @pbits(h.cstr)
+    var ci = 0
+    while ci < len(s):
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(base + ci), s[ci])
+        ci = ci + 1
+    [unlock-memory-partial]:
+        @store_u8(@pfrombits(base + len(s)), 0)
+    if h.hb_buffer == 0:
+        [unlock-memory-partial]:
+            h.hb_buffer = @call_ptr(@pfrombits(h.s_hb_buffer_create))
+        h.count_p = _th_zero(4)
+    else:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(h.s_hb_buffer_reset), h.hb_buffer)
     var infos = 0
     var positions = 0
     [unlock-memory-partial]:
-        infos = @call_ptr(@pfrombits(h.s_hb_glyph_infos), buf, count_p)
-        positions = @call_ptr(@pfrombits(h.s_hb_glyph_positions), buf, count_p)
+        @call_ptr(@pfrombits(h.s_hb_buffer_add_utf8), h.hb_buffer, h.cstr, len(s), 0, len(s))
+        @call_ptr(@pfrombits(h.s_hb_buffer_guess), h.hb_buffer)
+        @call_ptr(@pfrombits(h.s_hb_shape), h.hb_font, h.hb_buffer, 0, 0)
+        infos = @call_ptr(@pfrombits(h.s_hb_glyph_infos), h.hb_buffer, h.count_p)
+        positions = @call_ptr(@pfrombits(h.s_hb_glyph_positions), h.hb_buffer, h.count_p)
     var n = 0
     [unlock-memory-partial]:
-        n = @load_u32(count_p)
+        n = @load_u32(h.count_p)
+    while len(h.sh_glyphs) > n:
+        pop(h.sh_glyphs)
+        pop(h.sh_x_advance)
+        pop(h.sh_x_offset)
+        pop(h.sh_y_offset)
+    while len(h.sh_glyphs) < n:
+        push(h.sh_glyphs, 0)
+        push(h.sh_x_advance, 0.0)
+        push(h.sh_x_offset, 0.0)
+        push(h.sh_y_offset, 0.0)
     var i = 0
     while i < n:
         // hb_glyph_info_t / hb_glyph_position_t are 20 bytes each
-        var gid = _th_r32(infos, 20 * i)
-        var x_adv = _th_i32(positions, 20 * i)
-        var x_off = _th_i32(positions, 20 * i + 8)
-        var y_off = _th_i32(positions, 20 * i + 12)
-        push(shaped.glyphs, gid)
-        push(shaped.x_advance, float(x_adv) / 64.0)
-        push(shaped.x_offset, float(x_off) / 64.0)
-        push(shaped.y_offset, float(y_off) / 64.0)
-        shaped.width = shaped.width + float(x_adv) / 64.0
+        h.sh_glyphs[i] = _th_r32(infos, 20 * i)
+        h.sh_x_advance[i] = float(_th_i32(positions, 20 * i)) / 64.0
+        h.sh_x_offset[i] = float(_th_i32(positions, 20 * i + 8)) / 64.0
+        h.sh_y_offset[i] = float(_th_i32(positions, 20 * i + 12)) / 64.0
+        h.sh_width = h.sh_width + h.sh_x_advance[i]
         i = i + 1
-    [unlock-memory-partial]:
-        @call_ptr(@pfrombits(h.s_hb_buffer_destroy), buf)
-    return shaped
+    h.sh_count = n
+    return h.sh_width
+
+// Public shaping: the result arrays are the host's reusable
+// buffers, borrowed until the next shape/measure/draw on this
+// host. Copy them if they must outlive that.
+dfn text_shape(h: TextHost, s: Str, size_px: Int) -> ShapedText:
+    var w = _th_shape_into(h, s, size_px)
+    return ShapedText(h.sh_glyphs, h.sh_x_advance, h.sh_x_offset, h.sh_y_offset, w)
 
 // Shaped advance width in pixels -- the number layout should use
 // instead of estimating from character count.
 dfn text_measure(h: TextHost, s: Str, size_px: Int) -> Float:
-    return text_shape(h, s, size_px).width
+    return _th_shape_into(h, s, size_px)
 
 // Ascender in pixels at size_px (baseline offset from run top).
 dfn text_ascender(h: TextHost, size_px: Int) -> Float:
@@ -326,14 +371,14 @@ dfn _th_set_subbin(h: TextHost, subbin: Int) -> Unit:
 // rasterize), alpha-blending FreeType coverage. (x, y) is the run
 // top-left; the baseline sits text_ascender below it.
 // Returns the shaped width, 0 when the host is not open.
-dfn text_draw(h: TextHost, pixels: [Int], width: Int, height: Int, x: Float, y: Float, size_px: Int, s: Str, c: Color) -> Float:
+dfn text_draw(h: TextHost, pixels: [Int], width: Int, height: Int, x: Float, y: Float, size_px: Int, s: Str, c: Int) -> Float:
     if not h.ok or len(pixels) < width * height:
         return 0.0
-    var shaped = text_shape(h, s, size_px)
+    var shaped_width = _th_shape_into(h, s, size_px)
     var baseline = _th_round(y + text_ascender(h, size_px))
     var pen_x = x
     var gi = 0
-    while gi < len(shaped.glyphs):
+    while gi < h.sh_count:
         var subbin = _th_subbin(pen_x)
         _th_set_subbin(h, subbin)
         var rc = 0
@@ -341,7 +386,7 @@ dfn text_draw(h: TextHost, pixels: [Int], width: Int, height: Int, x: Float, y: 
             // FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT: light hinting
             // (vertical grid-fit, fractional horizontal) -- the
             // FreeType equivalent of DirectWrite natural-symmetric
-            rc = @call_ptr(@pfrombits(h.s_ft_load_glyph), h.ft_face, shaped.glyphs[gi], 65540)
+            rc = @call_ptr(@pfrombits(h.s_ft_load_glyph), h.ft_face, h.sh_glyphs[gi], 65540)
         if rc == 0:
             var slot = _th_r64(h.ft_face, 152)
             var rows = _th_r32(slot, 152)
@@ -351,8 +396,8 @@ dfn text_draw(h: TextHost, pixels: [Int], width: Int, height: Int, x: Float, y: 
             var left = _th_i32(slot, 192)
             var top = _th_i32(slot, 196)
             if buffer != 0 and rows > 0 and cols > 0:
-                var gx = int(_th_pen_int(pen_x + shaped.x_offset[gi])) + left
-                var gy = int(baseline - _th_round(shaped.y_offset[gi])) - top
+                var gx = int(_th_pen_int(pen_x + h.sh_x_offset[gi])) + left
+                var gy = int(baseline - _th_round(h.sh_y_offset[gi])) - top
                 var row = 0
                 while row < rows:
                     var py = gy + row
@@ -366,20 +411,20 @@ dfn text_draw(h: TextHost, pixels: [Int], width: Int, height: Int, x: Float, y: 
                                     cover = @load_u8(@pfrombits(buffer + row * pitch + col))
                                 if cover > 0:
                                     var idx = py * width + px
-                                    pixels[idx] = _th_blend(pixels[idx], c.r, c.g, c.b, cover * c.a / 255)
+                                    pixels[idx] = _th_blend(pixels[idx], color_r(c), color_g(c), color_b(c), cover * color_a(c) / 255)
                             col = col + 1
                     row = row + 1
-        pen_x = pen_x + shaped.x_advance[gi]
+        pen_x = pen_x + h.sh_x_advance[gi]
         gi = gi + 1
-    return shaped.width
+    return shaped_width
 
 // Draw every text lane of a frame over an already-rasterized quad
 // buffer, in the given color. This is the headless present path:
 // rasterize(frame) + text_draw_frame(host, frame, pixels, ...).
-dfn text_draw_frame(h: TextHost, f: Frame, pixels: [Int], width: Int, height: Int, c: Color) -> Int:
+dfn text_draw_frame(h: TextHost, f: Frame, pixels: [Int], width: Int, height: Int, c: Int) -> Int:
     var drawn = 0
     var i = 0
-    while i < len(f.texts):
+    while i < f.tcount:
         var w = text_draw(h, pixels, width, height, f.tx[i], f.ty[i], int(f.tsize[i]), f.texts[i], c)
         if w > 0.0:
             drawn = drawn + 1
@@ -447,24 +492,24 @@ dfn text_glyph_bitmap_subbin(host: TextHost, glyph: Int, size_px: Int, subbin: I
 // resets mid-run (generation bumps), instances already in the lane
 // from before the reset are stale -- atlas_add_frame handles that
 // by retrying; direct callers should watch atlas.generation.
-dfn atlas_add_run(atlas: GlyphAtlas, host: TextHost, lane: GlyphLane, x: Float, y: Float, size_px: Int, s: Str, c: Color) -> Float:
+dfn atlas_add_run(atlas: GlyphAtlas, host: TextHost, lane: GlyphLane, x: Float, y: Float, size_px: Int, s: Str, c: Int) -> Float:
     if not host.ok or size_px <= 0 or len(s) == 0:
         return 0.0
-    var shaped = text_shape(host, s, size_px)
+    var shaped_width = _th_shape_into(host, s, size_px)
     var baseline = _th_round(y + text_ascender(host, size_px))
     var pen_x = x
     var gi = 0
-    while gi < len(shaped.glyphs):
-        var subbin = _th_subbin(pen_x + shaped.x_offset[gi])
-        var key = shaped.glyphs[gi] * 4 + subbin
+    while gi < host.sh_count:
+        var subbin = _th_subbin(pen_x + host.sh_x_offset[gi])
+        var key = host.sh_glyphs[gi] * 4 + subbin
         var slot = atlas_lookup(atlas, key, size_px)
         if slot < 0:
-            var bmp = text_glyph_bitmap_subbin(host, shaped.glyphs[gi], size_px, subbin)
+            var bmp = text_glyph_bitmap_subbin(host, host.sh_glyphs[gi], size_px, subbin)
             slot = atlas_insert(atlas, key, size_px, bmp.w, bmp.h, bmp.left, bmp.top, bmp.alpha, bmp.w)
-        glyph_lane_push(lane, atlas, slot, _th_pen_int(pen_x + shaped.x_offset[gi]), baseline, 0.0, _th_round(shaped.y_offset[gi]), c)
-        pen_x = pen_x + shaped.x_advance[gi]
+        glyph_lane_push(lane, atlas, slot, _th_pen_int(pen_x + host.sh_x_offset[gi]), baseline, 0.0, _th_round(host.sh_y_offset[gi]), c)
+        pen_x = pen_x + host.sh_x_advance[gi]
         gi = gi + 1
-    return shaped.width
+    return shaped_width
 
 // Build the glyph lane for every text run of a frame. Retries the
 // whole frame when the atlas resets mid-build so the lane never
@@ -472,7 +517,7 @@ dfn atlas_add_run(atlas: GlyphAtlas, host: TextHost, lane: GlyphLane, x: Float, 
 // the atlas at all, the lane is cleared and 0 is returned
 // (fail-closed: the host falls back to text_draw_frame).
 // Returns the number of text runs drawn.
-dfn atlas_add_frame(atlas: GlyphAtlas, host: TextHost, f: Frame, lane: GlyphLane, c: Color) -> Int:
+dfn atlas_add_frame(atlas: GlyphAtlas, host: TextHost, f: Frame, lane: GlyphLane, c: Int) -> Int:
     if not host.ok:
         glyph_lane_clear(lane)
         return 0
@@ -482,7 +527,7 @@ dfn atlas_add_frame(atlas: GlyphAtlas, host: TextHost, f: Frame, lane: GlyphLane
         glyph_lane_clear(lane)
         var drawn = 0
         var i = 0
-        while i < len(f.texts):
+        while i < f.tcount:
             var w = atlas_add_run(atlas, host, lane, f.tx[i], f.ty[i], int(f.tsize[i]), f.texts[i], c)
             if w > 0.0:
                 drawn = drawn + 1
@@ -496,6 +541,10 @@ dfn atlas_add_frame(atlas: GlyphAtlas, host: TextHost, f: Frame, lane: GlyphLane
 dfn text_host_close(h: TextHost) -> Unit:
     if not h.ok:
         return
+    if h.hb_buffer != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(h.s_hb_buffer_destroy), h.hb_buffer)
+        h.hb_buffer = 0
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(h.s_ft_done_face), h.ft_face)
         @call_ptr(@pfrombits(h.s_ft_done_lib), h.ft_lib)

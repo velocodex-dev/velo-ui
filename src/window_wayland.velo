@@ -26,6 +26,9 @@
 // this package, so importing this host also brings the backend
 // (vk_open_wayland, vk_swapchain_*) into scope.
 
+// Single import for a Wayland app: UI engine, glyph atlas and
+// shaped text (text_host) come with this host.
+import "text_host.velo"
 import "pkg:velo-gpu/vulkan_swapchain"
 //
 
@@ -163,6 +166,7 @@ struct WlWindow:
     s_cancel_read: Int
     s_get_fd: Int
     s_poll_fd: Int
+    ev_count: Int
 
 // ---- normalized input events (wl_poll queue) ----
 const WL_EV_SEAT_CAPS = 1
@@ -349,15 +353,28 @@ dfn _wl_fixed(v: Int) -> Float:
     return float(_wl_i32(v)) / 256.0
 
 dfn _wl_push_event(w: WlWindow, kind: Int, code: Int, state: Int, time: Int, serial: Int, x: Float, y: Float) -> Unit:
-    push(w.ev_kind, kind)
-    push(w.ev_code, code)
-    push(w.ev_state, state)
-    push(w.ev_time, time)
-    push(w.ev_serial, serial)
-    push(w.ev_x, x)
-    push(w.ev_y, y)
-    push(w.ev_keysym, 0)
-    push(w.ev_text, "")
+    var i = w.ev_count
+    if i >= len(w.ev_kind):
+        push(w.ev_kind, kind)
+        push(w.ev_code, code)
+        push(w.ev_state, state)
+        push(w.ev_time, time)
+        push(w.ev_serial, serial)
+        push(w.ev_x, x)
+        push(w.ev_y, y)
+        push(w.ev_keysym, 0)
+        push(w.ev_text, "")
+    else:
+        w.ev_kind[i] = kind
+        w.ev_code[i] = code
+        w.ev_state[i] = state
+        w.ev_time[i] = time
+        w.ev_serial[i] = serial
+        w.ev_x[i] = x
+        w.ev_y[i] = y
+        w.ev_keysym[i] = 0
+        w.ev_text[i] = ""
+    w.ev_count = i + 1
 
 dfn _wl_listener(stubs: [Int]) -> Ptr:
     var arr = _wl_zero(8 * len(stubs))
@@ -447,7 +464,7 @@ dfn _wl_blank(width: Int, height: Int) -> WlWindow:
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, "", false, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        make_array(0, 0), make_array(0, ""), 0, 0, 0, 0, 0)
+        make_array(0, 0), make_array(0, ""), 0, 0, 0, 0, 0, 0)
 
 dfn wl_open(width: Int, height: Int, title: Str) -> WlWindow:
     var w = _wl_blank(width, height)
@@ -961,13 +978,16 @@ dfn _wl_drain_input(w: WlWindow) -> Unit:
     while w.seen_touch_up < n:
         var uid = _wl_i32(_wl_slot_arg(w.slot_touch_up, w.seen_touch_up, 4))
         w.touch_last_id = uid
-        var kept = make_array(0, 0)
         var ui = 0
         while ui < len(w.touch_ids):
-            if w.touch_ids[ui] != uid:
-                push(kept, w.touch_ids[ui])
-            ui = ui + 1
-        w.touch_ids = kept
+            if w.touch_ids[ui] == uid:
+                var uj = ui
+                while uj + 1 < len(w.touch_ids):
+                    w.touch_ids[uj] = w.touch_ids[uj + 1]
+                    uj = uj + 1
+                pop(w.touch_ids)
+            else:
+                ui = ui + 1
         w.touch_active = len(w.touch_ids)
         if w.touch_active == 0:
             w.touch_focus = false
@@ -999,7 +1019,8 @@ dfn _wl_drain_input(w: WlWindow) -> Unit:
         w.seen_touch_frame = 0
     n = _wl_slot_count(w.slot_touch_cancel)
     while w.seen_touch_cancel < n:
-        w.touch_ids = make_array(0, 0)
+        while len(w.touch_ids) > 0:
+            pop(w.touch_ids)
         w.touch_active = 0
         w.touch_focus = false
         _wl_push_event(w, WL_EV_TOUCH_CANCEL, 0, WL_RELEASED, 0, 0, w.touch_x, w.touch_y)
@@ -1090,8 +1111,8 @@ dfn _wl_drain_input(w: WlWindow) -> Unit:
             w.last_keysym = keysym
             w.last_text = key_text
             _wl_push_event(w, WL_EV_KEY, w.last_key, w.last_key_state, _wl_i32(_wl_slot_arg(w.slot_kbd_key, w.seen_kbd_key, 3)), _wl_i32(_wl_slot_arg(w.slot_kbd_key, w.seen_kbd_key, 2)), 0.0, 0.0)
-            w.ev_keysym[len(w.ev_keysym) - 1] = keysym
-            w.ev_text[len(w.ev_text) - 1] = key_text
+            w.ev_keysym[w.ev_count - 1] = keysym
+            w.ev_text[w.ev_count - 1] = key_text
             w.seen_kbd_key = w.seen_kbd_key + 1
     if w.seen_kbd_modifiers == n_mod and n_mod > 0:
         _wl_slot_reset(w.slot_kbd_modifiers)
@@ -1113,7 +1134,7 @@ dfn _wl_drain_input(w: WlWindow) -> Unit:
 // wl_poll appends; the app reads wl_event_count events and calls
 // wl_events_clear once per frame after consuming them.
 dfn wl_event_count(w: WlWindow) -> Int:
-    return len(w.ev_kind)
+    return w.ev_count
 
 dfn wl_event_kind(w: WlWindow, i: Int) -> Int:
     return w.ev_kind[i]
@@ -1146,15 +1167,7 @@ dfn wl_event_text(w: WlWindow, i: Int) -> Str:
     return w.ev_text[i]
 
 dfn wl_events_clear(w: WlWindow) -> Unit:
-    w.ev_kind = make_array(0, 0)
-    w.ev_code = make_array(0, 0)
-    w.ev_state = make_array(0, 0)
-    w.ev_time = make_array(0, 0)
-    w.ev_serial = make_array(0, 0)
-    w.ev_x = make_array(0, 0.0)
-    w.ev_y = make_array(0, 0.0)
-    w.ev_keysym = make_array(0, 0)
-    w.ev_text = make_array(0, "")
+    w.ev_count = 0
 
 // Drain recorded events: answer ping with pong, ack configure,
 // track size and close, normalize seat input into the queue.

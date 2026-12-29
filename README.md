@@ -27,9 +27,34 @@ velo-ui = "github:velocodex-dev/velo-ui"
 
 `velo-gpu` comes with it: it is a dependency of this package, so it
 is installed and pinned alongside with no separate
-`velocodex add velo-gpu`. The GPU contract is in scope from
-`pkg:velo-ui/ui`, and each window/text host imports its platform
-backend (Vulkan on Linux, D3D12 on Windows) for you.
+`velocodex add velo-gpu`. One import is all user code writes:
+
+```velo
+import "pkg:velo-ui/ui"
+```
+
+The compilation target selects the backend — D3D12 with native
+text on Windows, a Vulkan swapchain with X11 input and shaped
+text on Linux, the browser page over WASI on wasm32 — so the same source
+builds and runs for every target with no platform imports. The
+window API is the same everywhere:
+
+```velo
+import "pkg:velo-ui/ui"
+
+var win = window_open(960, 600, "Velocity UI")
+while window_frame(win):
+    window_quad(win, 24.0, 24.0, 200.0, 120.0, 16.0, color_rgb(255, 255, 255))
+    window_text(win, 48.0, 72.0, 18, "Hello, Velo", color_rgb(52, 61, 82))
+    if win.clicked:
+        println("click " + str(win.click_x) + "," + str(win.click_y))
+    if not window_present(win):
+        panic(win.error)
+window_close(win)
+``` Using a name that only exists on
+another platform is a compile error naming that platform, never a
+broken binary. The explicit host modules below remain available
+when you want one directly.
 
 ## Quick start
 
@@ -58,13 +83,38 @@ and the sim backend are already in scope.
 
 | import | contents |
 |---|---|
-| `pkg:velo-ui/ui` | widgets, rows, keyed state, frame lanes, software rasterizer |
+| `pkg:velo-ui/ui` | the one import: unified window API, widgets, rows, keyed state, frame lanes, software rasterizer, plus the text/GPU backend for the compilation target |
+| `pkg:velo-ui/window` | the unified window API on its own |
 | `pkg:velo-ui/text_host` | shaped, hinted text on Linux |
 | `pkg:velo-ui/text_win` | native Windows text |
 | `pkg:velo-ui/glyph_atlas` | glyph cache and text lane for GPU hosts |
-| `pkg:velo-ui/window_linux` | X11 window host |
-| `pkg:velo-ui/window_wayland` | Wayland window host with pointer, keyboard and touch input |
-| `pkg:velo-ui/window_win` | Windows window host (D3D12 swapchain, input) |
+| `pkg:velo-ui/window_linux` | X11 window host (single import: UI, text, Vulkan) |
+| `pkg:velo-ui/window_wayland` | Wayland window host with pointer, keyboard and touch input (single import) |
+| `pkg:velo-ui/window_win` | Windows window host, D3D12 swapchain and input (single import: UI, text, D3D12) |
+
+## Window API
+
+One window surface on every target; the backend (D3D12 on
+Windows, Vulkan on Linux) is chosen by the compilation target,
+never by an import in your code.
+
+- `window_open(w, h, title)` opens the window; `win.ok` is false
+  and `win.error` says why when no window, device or font is
+  available. `win.adapter` names the GPU.
+- `window_frame(win)` begins a frame and fills the input fields:
+  `win.clicked`, `win.click_x`, `win.click_y`, `win.mouse_x`,
+  `win.mouse_y`, `win.keys` (typed text), `win.backspace` and
+  `win.closed`. It returns false when the window closes.
+- Declare the frame with `window_quad`, `window_text` (baseline
+  at y, returns the advance), `window_text_centered`,
+  `window_text_measure` and `window_image` (one RGBA image
+  texture, drawn over quads and text).
+- `window_present(win)` presents the frame in one instanced draw
+  per lane; `win.presented` counts frames and `win.error`
+  explains a failure. `window_close(win)` releases the window.
+- `window_background(win, color)` sets the clear color, and
+  `window_read_pixel(win, x, y)` reads a presented pixel back
+  where the backend supports it (Linux), for tests.
 
 ## pkg:velo-ui/ui
 
@@ -77,8 +127,13 @@ and the sim backend are already in scope.
   values, `ui_inject_click` feeds a host click in, and
   `ui_request_quit` asks the host to close.
 - **Present**: `frame_instances(frame)` packs the frame for a GPU
-  host, `frame_summary` describes it in one line.
-- **Colors**: `color_rgb`, `color_rgba`, `color_pack`.
+  host into a buffer the frame reuses — copy it if you need it
+  past the next `frame_instances` or `frame_clear` call.
+  `frame_summary` describes the frame in one line.
+- **Colors**: a color is one packed `Int`, so declaring a frame
+  never allocates. `color_rgb` and `color_rgba` build one,
+  `color_r` / `color_g` / `color_b` / `color_a` read the channels
+  back, and `color_pack` is kept for call-site compatibility.
 - **Headless**: `rasterize`, `raster_pixel` and `raster_count_not`
   render a frame to pixels, so UI logic is testable with no window
   and no GPU, on every target including wasm.
@@ -101,7 +156,7 @@ Native Windows text with the system UI font, filling the same glyph
 atlas the D3D12 host presents.
 
 - `win_text_open()` opens the text host.
-- `win_text_measure(host, s, size)` measures a string.
+- `win_text_measure(host, size, s)` measures a string.
 - `win_text_add` adds a string to a glyph atlas and text lane.
 
 ## pkg:velo-ui/glyph_atlas
@@ -124,8 +179,9 @@ reports clicks back for `ui_inject_click`.
 ## pkg:velo-ui/window_win
 
 The Windows window: a D3D12 swapchain that presents the frame lanes
-and reports clicks and keys back. Importing it brings the D3D12
-backend into scope; off Windows it fails cleanly.
+and reports clicks and keys back. This one import brings the UI
+engine, glyph atlas, native text and the D3D12 backend into
+scope; off Windows it fails cleanly.
 
 - `d3d12_swapchain_open(w, h, title)`, `d3d12_present_quads`,
   `d3d12_present_quads_glyphs`, `d3d12_poll_input`,
@@ -160,6 +216,7 @@ velocodex run tests/test_ui.velo
 velocodex run tests/test_text_host.velo
 velocodex run tests/test_glyph_atlas.velo
 velocodex run tests/test_wayland_input.velo
+velocodex run tests/test_window.velo
 ```
 
 ## License

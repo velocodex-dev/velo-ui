@@ -14,6 +14,9 @@
 // this package, so importing this host also brings the backend
 // (vk_open, vk_draw_quads, vk_swapchain_*) into scope.
 
+// Single import for a Linux window app: UI engine, glyph atlas
+// and shaped text (text_host) come with this host.
+import "text_host.velo"
 import "pkg:velo-gpu/vulkan_swapchain"
 import "pkg:velo-gpu/vulkan_glyph"
 //
@@ -37,6 +40,21 @@ struct XWindow:
     s_close_display: Int
     visual: Int
     depth: Int
+    s_lookup_string: Int
+    s_intern_atom: Int
+    s_set_protocols: Int
+    wm_delete: Int
+    input_mouse_x: Int
+    input_mouse_y: Int
+    input_clicked: Bool
+    input_click_x: Int
+    input_click_y: Int
+    input_keys: Str
+    input_backspace: Int
+    input_closed: Bool
+    scratch: Ptr
+    fb: Ptr
+    fb_cap: Int
 
 dfn xw_zero(n: Int) -> Ptr:
     var p = @alloc(n)
@@ -51,8 +69,11 @@ dfn xw_sym(lib: Ptr, name: Str) -> Int:
         bits = @pbits(p)
     return bits
 
+dfn x11_empty(width: Int, height: Int) -> XWindow:
+    return XWindow(0, 0, 0, 0, width, height, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, "", 0, false, xw_zero(256), xw_zero(0), 0)
+
 dfn x11_open(width: Int, height: Int, title: Str) -> XWindow:
-    var w = XWindow(0, 0, 0, 0, width, height, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    var w = XWindow(0, 0, 0, 0, width, height, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, "", 0, false, xw_zero(256), xw_zero(0), 0)
     var lib = @dlopen("libX11.so.6")
     [unlock-memory-partial]:
         w.lib = @pbits(lib)
@@ -80,6 +101,9 @@ dfn x11_open(width: Int, height: Int, title: Str) -> XWindow:
     w.s_destroy_window = xw_sym(lib, "XDestroyWindow")
     w.s_free_gc = xw_sym(lib, "XFreeGC")
     w.s_close_display = xw_sym(lib, "XCloseDisplay")
+    w.s_lookup_string = xw_sym(lib, "XLookupString")
+    w.s_intern_atom = xw_sym(lib, "XInternAtom")
+    w.s_set_protocols = xw_sym(lib, "XSetWMProtocols")
     if s_open == 0 or s_create == 0:
         return w
     var rc = 0
@@ -113,11 +137,27 @@ dfn x11_open(width: Int, height: Int, title: Str) -> XWindow:
         i = i + 1
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(s_name), w.display, w.window, title_buf)
-        // ExposureMask | ButtonPressMask | KeyPressMask | StructureNotifyMask
-        @call_ptr(@pfrombits(s_select), w.display, w.window, 32768 + 4 + 1 + 131072)
+        // ExposureMask | ButtonPressMask | KeyPressMask |
+        // StructureNotifyMask | PointerMotionMask
+        @call_ptr(@pfrombits(s_select), w.display, w.window, 32768 + 4 + 1 + 131072 + 64)
         w.gc = @call_ptr(@pfrombits(s_gc), w.display, w.window, 0, 0)
         @call_ptr(@pfrombits(s_map), w.display, w.window)
         @call_ptr(@pfrombits(w.s_flush), w.display)
+    if w.s_intern_atom != 0 and w.s_set_protocols != 0:
+        var atom_name = xw_zero(32)
+        var atom_text = "WM_DELETE_WINDOW"
+        var ai = 0
+        while ai < len(atom_text):
+            [unlock-memory-partial]:
+                @store_u8(@pfrombits(@pbits(atom_name) + ai), atom_text[ai])
+            ai = ai + 1
+        [unlock-memory-partial]:
+            w.wm_delete = @call_ptr(@pfrombits(w.s_intern_atom), w.display, atom_name, 0)
+        if w.wm_delete != 0:
+            var protocols = xw_zero(8)
+            [unlock-memory-partial]:
+                @store_u64(protocols, w.wm_delete)
+                @call_ptr(@pfrombits(w.s_set_protocols), w.display, w.window, protocols, 1)
     return w
 
 // Present packed RGBA pixels (r | g<<8 | b<<16 | a<<24) with one
@@ -125,7 +165,10 @@ dfn x11_open(width: Int, height: Int, title: Str) -> XWindow:
 dfn x11_present(w: XWindow, pixels: [Int]) -> Bool:
     if w.display == 0 or len(pixels) < w.width * w.height:
         return false
-    var data = xw_zero(w.width * w.height * 4)
+    if w.fb_cap < w.width * w.height * 4:
+        w.fb = xw_zero(w.width * w.height * 4)
+        w.fb_cap = w.width * w.height * 4
+    var data = w.fb
     var base = 0
     [unlock-memory-partial]:
         base = @pbits(data)
@@ -179,8 +222,9 @@ dfn x11_poll(w: XWindow) -> Int:
         pending = @call_ptr(@pfrombits(w.s_pending), w.display)
     if pending <= 0:
         return 0 - 1
-    var event = xw_zero(192)
+    var event = w.scratch
     [unlock-memory-partial]:
+        @memset(event, 0, 192)
         @call_ptr(@pfrombits(w.s_next_event), w.display, event)
     var etype = 0
     [unlock-memory-partial]:
@@ -195,6 +239,84 @@ dfn x11_poll(w: XWindow) -> Int:
     if etype == 2 or etype == 33:
         return 0 - 2
     return 0 - 1
+
+// Drain every pending event into the input fields, the X11
+// counterpart of d3d12_poll_input: mouse position, one click
+// (button 1), typed text via XLookupString (shift/layout aware),
+// backspace count, Escape or the window close button sets
+// input_closed. Call x11_input_clear after consuming each frame.
+dfn x11_poll_input(w: XWindow) -> Unit:
+    if w.display == 0:
+        w.input_closed = true
+        return
+    var guard = 0
+    while guard < 256:
+        guard = guard + 1
+        var pending = 0
+        [unlock-memory-partial]:
+            pending = @call_ptr(@pfrombits(w.s_pending), w.display)
+        if pending <= 0:
+            return
+        var event = w.scratch
+        [unlock-memory-partial]:
+            @memset(event, 0, 192)
+            @call_ptr(@pfrombits(w.s_next_event), w.display, event)
+        var etype = 0
+        [unlock-memory-partial]:
+            etype = @load_u32(event)
+        if etype == 4 or etype == 6:
+            var ex = 0
+            var ey = 0
+            [unlock-memory-partial]:
+                ex = @load_u32(@pfrombits(@pbits(event) + 64))
+                ey = @load_u32(@pfrombits(@pbits(event) + 68))
+            w.input_mouse_x = ex
+            w.input_mouse_y = ey
+            if etype == 4:
+                var button = 0
+                [unlock-memory-partial]:
+                    button = @load_u32(@pfrombits(@pbits(event) + 84))
+                if button == 1:
+                    w.input_clicked = true
+                    w.input_click_x = ex
+                    w.input_click_y = ey
+        if etype == 2:
+            var buf = @alloc(0)
+            var keysym_p = @alloc(0)
+            [unlock-memory-partial]:
+                buf = @pfrombits(@pbits(w.scratch) + 192)
+                keysym_p = @pfrombits(@pbits(w.scratch) + 224)
+                @memset(buf, 0, 40)
+            var n = 0
+            if w.s_lookup_string != 0:
+                [unlock-memory-partial]:
+                    n = @call_ptr(@pfrombits(w.s_lookup_string), event, buf, 31, keysym_p, 0)
+            var keysym = 0
+            [unlock-memory-partial]:
+                keysym = @load_u64(keysym_p)
+            if keysym == 65288:
+                w.input_backspace = w.input_backspace + 1
+            if keysym == 65307:
+                w.input_closed = true
+            var ki = 0
+            while ki < n and ki < 31:
+                var code = 0
+                [unlock-memory-partial]:
+                    code = @load_u8(@pfrombits(@pbits(buf) + ki))
+                if code >= 32 and code < 127:
+                    w.input_keys = w.input_keys + str_from_bytes([code])
+                ki = ki + 1
+        if etype == 33:
+            var data0 = 0
+            [unlock-memory-partial]:
+                data0 = @load_u64(@pfrombits(@pbits(event) + 56))
+            if w.wm_delete == 0 or data0 == w.wm_delete:
+                w.input_closed = true
+
+dfn x11_input_clear(w: XWindow) -> Unit:
+    w.input_clicked = false
+    w.input_keys = ""
+    w.input_backspace = 0
 
 dfn x11_close(w: XWindow) -> Unit:
     if w.display == 0:

@@ -1,8 +1,8 @@
-// velo-ui Windows window host: the D3D12 swapchain window from
-// velo-gpu, imported here so a Windows app declares only velo-ui.
-// velo-gpu is a dependency of this package; importing this host
-// brings the backend (d3d12_swapchain_open, d3d12_present_*,
-// d3d12_poll_input) into scope. Off Windows the open fails closed
-// with NoDevice, never a panic.
+// velo-ui Windows window host: the single import for a Windows
+// window app. It brings the UI engine, glyph atlas and native
+// text (text_win) plus the D3D12 swapchain backend from velo-gpu
+// (d3d12_swapchain_open, d3d12_present_*, d3d12_poll_input) into
+// scope, so the app declares only velo-ui. Off Windows the open
+// fails closed with NoDevice, never a panic.
 
-import "pkg:velo-gpu/d3d12"
+import "text_win.velo"

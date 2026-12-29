@@ -1,0 +1,676 @@
+// velo-ui unified window API: the one window surface user code
+// writes, on every target.
+//
+//     import "pkg:velo-ui/ui"
+//
+//     var win = window_open(960, 600, "Velocity UI")
+//     while window_frame(win):
+//         window_quad(win, 24.0, 24.0, 200.0, 120.0, 16.0, color_rgb(255, 255, 255))
+//         window_text(win, 48.0, 72.0, 18, "Hello, Velo", color_rgb(52, 61, 82))
+//         if win.clicked:
+//             println("click " + str(win.click_x) + "," + str(win.click_y))
+//         if not window_present(win):
+//             panic(win.error)
+//     window_close(win)
+//
+// The compilation target selects the backend inside this module:
+// D3D12 + DirectWrite on Windows, Vulkan swapchain + X11 input +
+// HarfBuzz/FreeType text on Linux (x64 and ARM64). User code never
+// imports a platform module and never names a backend. Quads,
+// glyph text and one RGBA image texture are declared per frame
+// and presented in one instanced draw per lane. Input for the
+// frame (clicked/click_x/click_y, mouse_x/mouse_y, keys,
+// backspace, closed) is filled by window_frame before the body
+// runs. Fail-closed: window_open returns ok=false with error set
+// when no window/device/font is available, never a panic. On
+// wasm32 the host is the browser page: each presented frame is
+// written as one binary lane frame to WASI stdout and one input
+// line is read from WASI stdin per frame, so the same loop runs
+// in a Web Worker while the page draws the lanes on a canvas.
+
+[windows_x64]:
+    import "window_win.velo"
+
+[linux_x64]:
+    import "window_linux.velo"
+
+[linux_arm64]:
+    import "window_linux.velo"
+
+[wasm32]:
+    import "glyph_atlas.velo"
+
+// The window handle. Fields above the backend section are the
+// same on every target; the backend fields differ per platform
+// and user code does not touch them.
+[windows_x64]:
+    struct Window:
+        ok: Bool
+        width: Int
+        height: Int
+        presented: Int
+        closed: Bool
+        clicked: Bool
+        click_x: Int
+        click_y: Int
+        mouse_x: Int
+        mouse_y: Int
+        keys: Str
+        backspace: Int
+        adapter: Str
+        error: Str
+        bg: Int
+        frame: Frame
+        lane: GlyphLane
+        atlas: GlyphAtlas
+        image_lane: [Float]
+        image_count: Int
+        image_pixels: [Int]
+        image_w: Int
+        image_h: Int
+        image_version: Int
+        max_quads: Int
+        max_glyphs: Int
+        scratch_x: Float
+        scratch_y: Float
+        sc: D3d12Swapchain
+        text: WinText
+
+[linux_x64]:
+    struct Window:
+        ok: Bool
+        width: Int
+        height: Int
+        presented: Int
+        closed: Bool
+        clicked: Bool
+        click_x: Int
+        click_y: Int
+        mouse_x: Int
+        mouse_y: Int
+        keys: Str
+        backspace: Int
+        adapter: Str
+        error: Str
+        bg: Int
+        frame: Frame
+        lane: GlyphLane
+        atlas: GlyphAtlas
+        image_lane: [Float]
+        image_count: Int
+        image_pixels: [Int]
+        image_w: Int
+        image_h: Int
+        image_version: Int
+        max_quads: Int
+        max_glyphs: Int
+        scratch_x: Float
+        scratch_y: Float
+        xw: XWindow
+        sc: VkSwapchain
+        host: TextHost
+
+[linux_arm64]:
+    struct Window:
+        ok: Bool
+        width: Int
+        height: Int
+        presented: Int
+        closed: Bool
+        clicked: Bool
+        click_x: Int
+        click_y: Int
+        mouse_x: Int
+        mouse_y: Int
+        keys: Str
+        backspace: Int
+        adapter: Str
+        error: Str
+        bg: Int
+        frame: Frame
+        lane: GlyphLane
+        atlas: GlyphAtlas
+        image_lane: [Float]
+        image_count: Int
+        image_pixels: [Int]
+        image_w: Int
+        image_h: Int
+        image_version: Int
+        max_quads: Int
+        max_glyphs: Int
+        scratch_x: Float
+        scratch_y: Float
+        xw: XWindow
+        sc: VkSwapchain
+        host: TextHost
+
+[wasm32]:
+    struct Window:
+        ok: Bool
+        width: Int
+        height: Int
+        presented: Int
+        closed: Bool
+        clicked: Bool
+        click_x: Int
+        click_y: Int
+        mouse_x: Int
+        mouse_y: Int
+        keys: Str
+        backspace: Int
+        adapter: Str
+        error: Str
+        bg: Int
+        frame: Frame
+        lane: GlyphLane
+        atlas: GlyphAtlas
+        image_lane: [Float]
+        image_count: Int
+        image_pixels: [Int]
+        image_w: Int
+        image_h: Int
+        image_version: Int
+        max_quads: Int
+        max_glyphs: Int
+        scratch_x: Float
+        scratch_y: Float
+        text_colors: [Int]
+        sent_image_version: Int
+        input_buf: Ptr
+        packet_buf: Ptr
+        packet_cap: Int
+        parse_pos: Int
+        parse_len: Int
+
+// ---- platform backends: open / poll / text / present / close ----
+
+[windows_x64]:
+    dfn _window_blank(width: Int, height: Int) -> Window:
+        return Window(false, width, height, 0, false, false, 0, 0, 0, 0, "", 0, "", "", color_rgb(233, 237, 244), frame_new(), glyph_lane_new(), atlas_new(1024, 1024), make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, 0, 0, 0.0, 0.0, d3d12_swapchain_empty(), WinText(false, 0, 0, 0, 0, 0, @alloc(256), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), 0))
+
+    dfn _window_open_impl(width: Int, height: Int, title: Str) -> Window:
+        var win = _window_blank(width, height)
+        win.sc = d3d12_swapchain_open(width, height, title)
+        if win.sc.device == 0 or win.sc.swapchain == 0:
+            win.error = "window open failed: stage=" + win.sc.last_stage + " " + gpu_err_name(win.sc.last_error) + " hr=" + str(win.sc.last_hr)
+            return win
+        win.adapter = win.sc.adapter_name
+        win.text = win_text_open()
+        if win.text.ok == false:
+            win.error = "window text host failed"
+            d3d12_swapchain_close(win.sc)
+            return win
+        win.ok = true
+        return win
+
+    dfn _window_poll_impl(win: Window) -> Unit:
+        d3d12_poll_input(win.sc)
+        win.mouse_x = win.sc.input_mouse_x
+        win.mouse_y = win.sc.input_mouse_y
+        win.clicked = win.sc.input_clicked
+        win.click_x = win.sc.input_click_x
+        win.click_y = win.sc.input_click_y
+        win.keys = win.sc.input_keys
+        win.backspace = win.sc.input_backspace
+        win.closed = win.sc.input_closed
+        d3d12_input_clear(win.sc)
+
+    dfn _window_text_impl(win: Window, x: Float, baseline: Float, size_px: Int, s: Str, c: Int) -> Float:
+        return win_text_add(win.text, win.atlas, win.lane, x, baseline, size_px, s, c)
+
+    dfn _window_measure_impl(win: Window, size_px: Int, s: Str) -> Float:
+        return win_text_measure(win.text, size_px, s)
+
+    dfn _window_present_impl(win: Window) -> Bool:
+        var quads = frame_instances(win.frame)
+        var glyphs = glyph_lane_instances(win.lane)
+        var ok = d3d12_present_quads_glyphs_image(win.sc, float(color_r(win.bg)) / 255.0, float(color_g(win.bg)) / 255.0, float(color_b(win.bg)) / 255.0, quads, frame_quad_count(win.frame), glyphs, glyph_lane_count(win.lane), win.atlas.alpha, win.atlas.width, win.atlas.height, atlas_version(win.atlas), win.image_lane, win.image_count, win.image_pixels, win.image_w, win.image_h, win.image_version)
+        if not ok:
+            win.error = "present failed: stage=" + win.sc.last_stage + " " + gpu_err_name(win.sc.last_error) + " hr=" + str(win.sc.last_hr)
+        win.presented = win.sc.presented
+        return ok
+
+    dfn _window_read_pixel_impl(win: Window, x: Int, y: Int) -> Int:
+        return 0 - 1
+
+    dfn _window_close_impl(win: Window) -> Unit:
+        d3d12_swapchain_close(win.sc)
+
+[linux_x64]:
+    dfn _window_blank(width: Int, height: Int) -> Window:
+        return Window(false, width, height, 0, false, false, 0, 0, 0, 0, "", 0, "", "", color_rgb(233, 237, 244), frame_new(), glyph_lane_new(), atlas_new(1024, 1024), make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, 0, 0, 0.0, 0.0, x11_empty(width, height), vk_swapchain_empty(), text_host_open(""))
+
+    dfn _window_open_impl(width: Int, height: Int, title: Str) -> Window:
+        var win = _window_blank(width, height)
+        win.xw = x11_open(width, height, title)
+        if win.xw.display == 0:
+            win.error = "window open failed: no X11 display (DISPLAY unset or libX11 missing)"
+            return win
+        win.sc = vk_swapchain_open(win.xw.display, win.xw.window, width, height)
+        if win.sc.gpu.device == 0 or win.sc.swapchain == 0:
+            win.error = "window open failed: Vulkan swapchain " + gpu_err_name(win.sc.gpu.last_error) + " result=" + str(win.sc.last_result)
+            x11_close(win.xw)
+            return win
+        win.adapter = win.sc.gpu.device_name
+        win.host = text_host_open("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+        if not win.host.ok:
+            win.host = text_host_open("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf")
+        if not win.host.ok:
+            win.host = text_host_open("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf")
+        if not win.host.ok:
+            win.error = "window text host failed: no HarfBuzz/FreeType or system font"
+            vk_swapchain_close(win.sc)
+            x11_close(win.xw)
+            return win
+        win.ok = true
+        return win
+
+    dfn _window_poll_impl(win: Window) -> Unit:
+        x11_poll_input(win.xw)
+        win.mouse_x = win.xw.input_mouse_x
+        win.mouse_y = win.xw.input_mouse_y
+        win.clicked = win.xw.input_clicked
+        win.click_x = win.xw.input_click_x
+        win.click_y = win.xw.input_click_y
+        win.keys = win.xw.input_keys
+        win.backspace = win.xw.input_backspace
+        win.closed = win.xw.input_closed
+        x11_input_clear(win.xw)
+
+    dfn _window_text_impl(win: Window, x: Float, baseline: Float, size_px: Int, s: Str, c: Int) -> Float:
+        return atlas_add_run(win.atlas, win.host, win.lane, x, baseline - text_ascender(win.host, size_px), size_px, s, c)
+
+    dfn _window_measure_impl(win: Window, size_px: Int, s: Str) -> Float:
+        return text_measure(win.host, s, size_px)
+
+    dfn _window_present_impl(win: Window) -> Bool:
+        var quads = frame_instances(win.frame)
+        var glyphs = glyph_lane_instances(win.lane)
+        var ok = vk_swapchain_present_glyphs_image(win.sc, float(color_r(win.bg)) / 255.0, float(color_g(win.bg)) / 255.0, float(color_b(win.bg)) / 255.0, quads, frame_quad_count(win.frame), glyphs, glyph_lane_count(win.lane), win.atlas.alpha, win.atlas.width, win.atlas.height, atlas_version(win.atlas), win.image_lane, win.image_count, win.image_pixels, win.image_w, win.image_h, win.image_version)
+        if not ok:
+            win.error = "present failed: Vulkan " + gpu_err_name(win.sc.gpu.last_error) + " result=" + str(win.sc.last_result)
+        win.presented = win.sc.frames_presented
+        return ok
+
+    dfn _window_read_pixel_impl(win: Window, x: Int, y: Int) -> Int:
+        return x11_read_pixel(win.xw, x, y)
+
+    dfn _window_close_impl(win: Window) -> Unit:
+        vk_swapchain_close(win.sc)
+        text_host_close(win.host)
+        x11_close(win.xw)
+
+[linux_arm64]:
+    dfn _window_blank(width: Int, height: Int) -> Window:
+        return Window(false, width, height, 0, false, false, 0, 0, 0, 0, "", 0, "", "", color_rgb(233, 237, 244), frame_new(), glyph_lane_new(), atlas_new(1024, 1024), make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, 0, 0, 0.0, 0.0, x11_empty(width, height), vk_swapchain_empty(), text_host_open(""))
+
+    dfn _window_open_impl(width: Int, height: Int, title: Str) -> Window:
+        var win = _window_blank(width, height)
+        win.xw = x11_open(width, height, title)
+        if win.xw.display == 0:
+            win.error = "window open failed: no X11 display (DISPLAY unset or libX11 missing)"
+            return win
+        win.sc = vk_swapchain_open(win.xw.display, win.xw.window, width, height)
+        if win.sc.gpu.device == 0 or win.sc.swapchain == 0:
+            win.error = "window open failed: Vulkan swapchain " + gpu_err_name(win.sc.gpu.last_error) + " result=" + str(win.sc.last_result)
+            x11_close(win.xw)
+            return win
+        win.adapter = win.sc.gpu.device_name
+        win.host = text_host_open("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+        if not win.host.ok:
+            win.host = text_host_open("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf")
+        if not win.host.ok:
+            win.host = text_host_open("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf")
+        if not win.host.ok:
+            win.error = "window text host failed: no HarfBuzz/FreeType or system font"
+            vk_swapchain_close(win.sc)
+            x11_close(win.xw)
+            return win
+        win.ok = true
+        return win
+
+    dfn _window_poll_impl(win: Window) -> Unit:
+        x11_poll_input(win.xw)
+        win.mouse_x = win.xw.input_mouse_x
+        win.mouse_y = win.xw.input_mouse_y
+        win.clicked = win.xw.input_clicked
+        win.click_x = win.xw.input_click_x
+        win.click_y = win.xw.input_click_y
+        win.keys = win.xw.input_keys
+        win.backspace = win.xw.input_backspace
+        win.closed = win.xw.input_closed
+        x11_input_clear(win.xw)
+
+    dfn _window_text_impl(win: Window, x: Float, baseline: Float, size_px: Int, s: Str, c: Int) -> Float:
+        return atlas_add_run(win.atlas, win.host, win.lane, x, baseline - text_ascender(win.host, size_px), size_px, s, c)
+
+    dfn _window_measure_impl(win: Window, size_px: Int, s: Str) -> Float:
+        return text_measure(win.host, s, size_px)
+
+    dfn _window_present_impl(win: Window) -> Bool:
+        var quads = frame_instances(win.frame)
+        var glyphs = glyph_lane_instances(win.lane)
+        var ok = vk_swapchain_present_glyphs_image(win.sc, float(color_r(win.bg)) / 255.0, float(color_g(win.bg)) / 255.0, float(color_b(win.bg)) / 255.0, quads, frame_quad_count(win.frame), glyphs, glyph_lane_count(win.lane), win.atlas.alpha, win.atlas.width, win.atlas.height, atlas_version(win.atlas), win.image_lane, win.image_count, win.image_pixels, win.image_w, win.image_h, win.image_version)
+        if not ok:
+            win.error = "present failed: Vulkan " + gpu_err_name(win.sc.gpu.last_error) + " result=" + str(win.sc.last_result)
+        win.presented = win.sc.frames_presented
+        return ok
+
+    dfn _window_read_pixel_impl(win: Window, x: Int, y: Int) -> Int:
+        return x11_read_pixel(win.xw, x, y)
+
+    dfn _window_close_impl(win: Window) -> Unit:
+        vk_swapchain_close(win.sc)
+        text_host_close(win.host)
+        x11_close(win.xw)
+
+[wasm32]:
+    dfn _window_blank(width: Int, height: Int) -> Window:
+        return Window(false, width, height, 0, false, false, 0, 0, 0, 0, "", 0, "", "", color_rgb(233, 237, 244), frame_new(), glyph_lane_new(), atlas_new(16, 16), make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, 0, 0, 0.0, 0.0, make_array(0, 0), 0, @alloc(512), @alloc(65536), 65536, 0, 0)
+
+    dfn _window_open_impl(width: Int, height: Int, title: Str) -> Window:
+        var win = _window_blank(width, height)
+        win.adapter = "Browser WASI canvas"
+        win.ok = true
+        return win
+
+    // One input line per frame from WASI stdin:
+    //   I <mouse_x> <mouse_y> <clicked> <click_x> <click_y>
+    //     <backspace> <closed> <keys as hex, or ->
+    // The browser host blocks in fd_read until the page sends the
+    // next frame tick, which is also the frame pacing.
+    dfn _wasm_byte(win: Window, i: Int) -> Int:
+        var c = 0
+        [unlock-memory-partial]:
+            c = @load_u8(@pfrombits(@pbits(win.input_buf) + i))
+        return c
+
+    dfn _wasm_parse_int(win: Window) -> Int:
+        while win.parse_pos < win.parse_len and _wasm_byte(win, win.parse_pos) == 32:
+            win.parse_pos = win.parse_pos + 1
+        var neg = false
+        if win.parse_pos < win.parse_len and _wasm_byte(win, win.parse_pos) == 45:
+            neg = true
+            win.parse_pos = win.parse_pos + 1
+        var v = 0
+        while win.parse_pos < win.parse_len and _wasm_byte(win, win.parse_pos) >= 48 and _wasm_byte(win, win.parse_pos) <= 57:
+            v = v * 10 + (_wasm_byte(win, win.parse_pos) - 48)
+            win.parse_pos = win.parse_pos + 1
+        if neg:
+            return 0 - v
+        return v
+
+    dfn _wasm_hex_val(c: Int) -> Int:
+        if c >= 48 and c <= 57:
+            return c - 48
+        if c >= 97 and c <= 102:
+            return c - 87
+        if c >= 65 and c <= 70:
+            return c - 55
+        return 0
+
+    dfn _window_poll_impl(win: Window) -> Unit:
+        var n = 0
+        [unlock-memory-partial]:
+            n = @read(0, win.input_buf, 512)
+        if n <= 0:
+            win.closed = true
+            return
+        win.parse_len = n
+        win.parse_pos = 1
+        win.mouse_x = _wasm_parse_int(win)
+        win.mouse_y = _wasm_parse_int(win)
+        win.clicked = _wasm_parse_int(win) != 0
+        win.click_x = _wasm_parse_int(win)
+        win.click_y = _wasm_parse_int(win)
+        win.backspace = _wasm_parse_int(win)
+        win.closed = _wasm_parse_int(win) != 0
+        while win.parse_pos < win.parse_len and _wasm_byte(win, win.parse_pos) == 32:
+            win.parse_pos = win.parse_pos + 1
+        win.keys = ""
+        if win.parse_pos + 1 < win.parse_len and _wasm_byte(win, win.parse_pos) != 45 and _wasm_byte(win, win.parse_pos) != 10:
+            var key_bytes = make_array(0, 0)
+            while win.parse_pos + 1 < win.parse_len and _wasm_byte(win, win.parse_pos) != 45 and _wasm_byte(win, win.parse_pos) != 10:
+                push(key_bytes, _wasm_hex_val(_wasm_byte(win, win.parse_pos)) * 16 + _wasm_hex_val(_wasm_byte(win, win.parse_pos + 1)))
+                win.parse_pos = win.parse_pos + 2
+            win.keys = str_from_bytes(key_bytes)
+
+    // Text is declared as runs and drawn by the page with its own
+    // font; measure approximates that font so centering and caret
+    // placement land close. Narrow and wide letters get their own
+    // factors instead of one flat advance.
+    dfn _window_measure_impl(win: Window, size_px: Int, s: Str) -> Float:
+        var w = 0.0
+        var i = 0
+        while i < len(s):
+            var c = s[i]
+            var f = 0.52
+            if c == 32:
+                f = 0.28
+            if c == 105 or c == 108 or c == 106 or c == 116 or c == 102 or c == 73 or c == 46 or c == 44 or c == 58 or c == 39 or c == 124:
+                f = 0.30
+            if c == 109 or c == 119 or c == 77 or c == 87:
+                f = 0.82
+            if c >= 65 and c <= 90 and f == 0.52:
+                f = 0.66
+            if c >= 48 and c <= 57:
+                f = 0.56
+            w = w + f * float(size_px)
+            i = i + 1
+        return w
+
+    dfn _window_text_impl(win: Window, x: Float, baseline: Float, size_px: Int, s: Str, c: Int) -> Float:
+        var idx = win.frame.tcount
+        frame_text(win.frame, x, baseline, float(size_px), s)
+        if idx >= len(win.text_colors):
+            push(win.text_colors, color_pack(c))
+        else:
+            win.text_colors[idx] = color_pack(c)
+        return _window_measure_impl(win, size_px, s)
+
+    // Present writes one binary lane frame to WASI stdout:
+    //   header 40 B: magic "VUI1", total u32, width, height,
+    //     bg packed RGBA, quad count, text count, image count,
+    //     image version, image width, image height (u32 each)
+    //   quads 24 B: x y w h radius f32, r g b a u8
+    //   texts: x y size f32, r g b a u8, byte length u32, UTF-8
+    //   images 16 B: x y w h f32; then, only when the image
+    //     version changed, image_w*image_h*4 RGBA bytes
+    dfn _window_present_impl(win: Window) -> Bool:
+        var nq = frame_quad_count(win.frame)
+        var nt = win.frame.tcount
+        var send_pixels = 0
+        if win.image_count > 0 and win.image_version != win.sent_image_version:
+            send_pixels = win.image_w * win.image_h * 4
+        var total = 44 + nq * 24 + win.image_count * 16 + send_pixels
+        var ti = 0
+        while ti < nt:
+            total = total + 20 + len(win.frame.texts[ti])
+            ti = ti + 1
+        if total > win.packet_cap:
+            win.packet_buf = @alloc(total)
+            win.packet_cap = total
+        var buf = win.packet_buf
+        var off = 0
+        [unlock-memory-partial]:
+            @store_u8(buf, 86)
+            @store_u8(@pfrombits(@pbits(buf) + 1), 85)
+            @store_u8(@pfrombits(@pbits(buf) + 2), 73)
+            @store_u8(@pfrombits(@pbits(buf) + 3), 49)
+            @store_u32(@pfrombits(@pbits(buf) + 4), total)
+            @store_u32(@pfrombits(@pbits(buf) + 8), win.width)
+            @store_u32(@pfrombits(@pbits(buf) + 12), win.height)
+            @store_u32(@pfrombits(@pbits(buf) + 16), color_pack(win.bg))
+            @store_u32(@pfrombits(@pbits(buf) + 20), nq)
+            @store_u32(@pfrombits(@pbits(buf) + 24), nt)
+            @store_u32(@pfrombits(@pbits(buf) + 28), win.image_count)
+            @store_u32(@pfrombits(@pbits(buf) + 32), win.image_version)
+            @store_u32(@pfrombits(@pbits(buf) + 36), win.image_w)
+            @store_u32(@pfrombits(@pbits(buf) + 40), win.image_h)
+            off = 44
+            var q = 0
+            while q < nq:
+                var qb = @pbits(buf) + off
+                @store_f32(@pfrombits(qb), win.frame.qx[q])
+                @store_f32(@pfrombits(qb + 4), win.frame.qy[q])
+                @store_f32(@pfrombits(qb + 8), win.frame.qw[q])
+                @store_f32(@pfrombits(qb + 12), win.frame.qh[q])
+                @store_f32(@pfrombits(qb + 16), win.frame.qradius[q])
+                @store_u8(@pfrombits(qb + 20), win.frame.qr[q])
+                @store_u8(@pfrombits(qb + 21), win.frame.qg[q])
+                @store_u8(@pfrombits(qb + 22), win.frame.qb[q])
+                @store_u8(@pfrombits(qb + 23), win.frame.qa[q])
+                off = off + 24
+                q = q + 1
+            var t = 0
+            while t < nt:
+                var tb = @pbits(buf) + off
+                @store_f32(@pfrombits(tb), win.frame.tx[t])
+                @store_f32(@pfrombits(tb + 4), win.frame.ty[t])
+                @store_f32(@pfrombits(tb + 8), win.frame.tsize[t])
+                var packed = win.text_colors[t]
+                @store_u8(@pfrombits(tb + 12), (packed >> 16) & 255)
+                @store_u8(@pfrombits(tb + 13), (packed >> 8) & 255)
+                @store_u8(@pfrombits(tb + 14), packed & 255)
+                @store_u8(@pfrombits(tb + 15), (packed >> 24) & 255)
+                var s = win.frame.texts[t]
+                @store_u32(@pfrombits(tb + 16), len(s))
+                off = off + 20
+                var k = 0
+                while k < len(s):
+                    @store_u8(@pfrombits(@pbits(buf) + off), s[k])
+                    off = off + 1
+                    k = k + 1
+                t = t + 1
+            var im = 0
+            while im < win.image_count:
+                var ib = @pbits(buf) + off
+                @store_f32(@pfrombits(ib), win.image_lane[im * 12])
+                @store_f32(@pfrombits(ib + 4), win.image_lane[im * 12 + 1])
+                @store_f32(@pfrombits(ib + 8), win.image_lane[im * 12 + 2])
+                @store_f32(@pfrombits(ib + 12), win.image_lane[im * 12 + 3])
+                off = off + 16
+                im = im + 1
+            var p = 0
+            while p < send_pixels:
+                @store_u8(@pfrombits(@pbits(buf) + off), win.image_pixels[p])
+                off = off + 1
+                p = p + 1
+            var written = 0
+            while written < total:
+                var w = @write(1, @pfrombits(@pbits(buf) + written), total - written)
+                if w <= 0:
+                    written = total
+                else:
+                    written = written + w
+        if send_pixels > 0:
+            win.sent_image_version = win.image_version
+        win.presented = win.presented + 1
+        return true
+
+    dfn _window_read_pixel_impl(win: Window, x: Int, y: Int) -> Int:
+        return 0 - 1
+
+    dfn _window_close_impl(win: Window) -> Unit:
+        win.closed = true
+
+
+// ---- the unified API (same source on every target) ----
+
+dfn window_open(width: Int, height: Int, title: Str) -> Window:
+    return _window_open_impl(width, height, title)
+
+// Begin a frame: poll input into win.clicked / win.keys /
+// win.backspace / win.mouse_* / win.closed and clear the draw
+// lanes. Returns false when the window is closed or never
+// opened, so `while window_frame(win):` is the whole loop.
+dfn window_frame(win: Window) -> Bool:
+    if not win.ok or win.closed:
+        return false
+    win.clicked = false
+    win.keys = ""
+    win.backspace = 0
+    _window_poll_impl(win)
+    frame_clear(win.frame)
+    glyph_lane_clear(win.lane)
+    win.image_count = 0
+    return not win.closed
+
+dfn window_background(win: Window, c: Int) -> Unit:
+    win.bg = c
+
+dfn window_quad(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, c: Int) -> Unit:
+    frame_quad(win.frame, x, y, w, h, radius, c)
+
+// Draw text with its baseline at y; returns the advance width.
+dfn window_text(win: Window, x: Float, baseline: Float, size_px: Int, s: Str, c: Int) -> Float:
+    return _window_text_impl(win, x, baseline, size_px, s, c)
+
+dfn window_text_measure(win: Window, size_px: Int, s: Str) -> Float:
+    return _window_measure_impl(win, size_px, s)
+
+dfn window_text_centered(win: Window, cx: Float, baseline: Float, size_px: Int, s: Str, c: Int) -> Unit:
+    // Park cx/baseline in the handle before measuring: measuring
+    // is an FFI-heavy call and Float parameters held in registers
+    // across it have been observed corrupted on Linux.
+    win.scratch_x = cx
+    win.scratch_y = baseline
+    var w = window_text_measure(win, size_px, s)
+    window_text(win, win.scratch_x - w / 2.0, win.scratch_y, size_px, s, c)
+
+// Draw an RGBA8 sRGB image (row-major bytes, one per channel) in
+// a rect, over quads and text. One image texture is kept: the
+// first call (or a size change) uploads it; call
+// window_image_update to replace the contents at the same size.
+dfn window_image(win: Window, x: Float, y: Float, w: Float, h: Float, pixels: [Int], pixels_w: Int, pixels_h: Int) -> Unit:
+    if pixels_w != win.image_w or pixels_h != win.image_h or win.image_version == 0:
+        window_image_update(win, pixels, pixels_w, pixels_h)
+    var base = win.image_count * 12
+    while len(win.image_lane) < base + 12:
+        push(win.image_lane, 0.0)
+    win.image_lane[base] = x
+    win.image_lane[base + 1] = y
+    win.image_lane[base + 2] = w
+    win.image_lane[base + 3] = h
+    win.image_lane[base + 4] = 0.0
+    win.image_lane[base + 5] = 0.0
+    win.image_lane[base + 6] = 1.0
+    win.image_lane[base + 7] = 1.0
+    win.image_lane[base + 8] = 1.0
+    win.image_lane[base + 9] = 1.0
+    win.image_lane[base + 10] = 1.0
+    win.image_lane[base + 11] = 1.0
+    win.image_count = win.image_count + 1
+
+dfn window_image_update(win: Window, pixels: [Int], pixels_w: Int, pixels_h: Int) -> Unit:
+    win.image_pixels = pixels
+    win.image_w = pixels_w
+    win.image_h = pixels_h
+    win.image_version = win.image_version + 1
+
+// Present the declared frame. False (with win.error set) when
+// the backend fails; win.presented counts presented frames.
+dfn window_present(win: Window) -> Bool:
+    if not win.ok:
+        return false
+    if frame_quad_count(win.frame) > win.max_quads:
+        win.max_quads = frame_quad_count(win.frame)
+    if glyph_lane_count(win.lane) > win.max_glyphs:
+        win.max_glyphs = glyph_lane_count(win.lane)
+    return _window_present_impl(win)
+
+dfn window_atlas_summary(win: Window) -> Str:
+    return atlas_summary(win.atlas)
+
+// Read one presented pixel back (packed RGBA, -1 when the
+// backend cannot: Windows/wasm). For tests and proofs.
+dfn window_read_pixel(win: Window, x: Int, y: Int) -> Int:
+    if not win.ok:
+        return 0 - 1
+    return _window_read_pixel_impl(win, x, y)
+
+dfn window_close(win: Window) -> Unit:
+    if win.ok:
+        _window_close_impl(win)
+    win.ok = false
+    win.closed = true

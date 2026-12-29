@@ -22,12 +22,24 @@ struct WinText:
     face_semibold: Int
     upem_regular: Int
     upem_semibold: Int
+    scratch: Ptr
+    adv_code: [Int]
+    adv_size: [Int]
+    adv_val: [Float]
+    adv_count: Int
 
 dfn _wt_zero(n: Int) -> Ptr:
     var p = @alloc(n)
     [unlock-memory-partial]:
         @memset(p, 0, n)
     return p
+
+dfn _wt_scratch(h: WinText, off: Int, n: Int) -> Ptr:
+    var out = @alloc(0)
+    [unlock-memory-partial]:
+        out = @pfrombits(@pbits(h.scratch) + off)
+        @memset(out, 0, n)
+    return out
 
 dfn _wt_bits(p: Ptr) -> Int:
     var v = 0
@@ -141,7 +153,7 @@ dfn _wt_upem(face: Int) -> Int:
     return upem
 
 dfn win_text_open() -> WinText:
-    var h = WinText(false, 0, 0, 0, 2048, 2048)
+    var h = WinText(false, 0, 0, 0, 2048, 2048, _wt_zero(256), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), 0)
     var lib = @dlopen("dwrite.dll")
     if _wt_bits(lib) == 0:
         return h
@@ -183,9 +195,9 @@ dfn _wt_face_for(h: WinText, size_px: Int) -> Int:
         return h.face_semibold
     return h.face_regular
 
-dfn _wt_glyph_index(face: Int, code: Int) -> Int:
-    var cp = _wt_zero(4)
-    var gid = _wt_zero(2)
+dfn _wt_glyph_index(h: WinText, face: Int, code: Int) -> Int:
+    var cp = _wt_scratch(h, 0, 4)
+    var gid = _wt_scratch(h, 8, 2)
     _wt_w32(cp, 0, code)
     var hr = 0
     [unlock-memory-partial]:
@@ -200,12 +212,17 @@ dfn _wt_glyph_index(face: Int, code: Int) -> Int:
 dfn win_text_advance(h: WinText, code: Int, size_px: Int) -> Float:
     if h.ok == false:
         return 0.0
+    var ci = 0
+    while ci < h.adv_count:
+        if h.adv_code[ci] == code and h.adv_size[ci] == size_px:
+            return h.adv_val[ci]
+        ci = ci + 1
     var face = _wt_face_for(h, size_px)
-    var gid = _wt_glyph_index(face, code)
-    var ids = _wt_zero(2)
+    var gid = _wt_glyph_index(h, face, code)
+    var ids = _wt_scratch(h, 16, 2)
     [unlock-memory-partial]:
         @store_u16(ids, gid)
-    var metrics = _wt_zero(28)
+    var metrics = _wt_scratch(h, 32, 28)
     var hr = 0
     [unlock-memory-partial]:
         hr = @call_ptr(@pfrombits(_wt_vt(face, 10)), face, ids, 1, metrics, 0)
@@ -217,7 +234,17 @@ dfn win_text_advance(h: WinText, code: Int, size_px: Int) -> Float:
     var upem = h.upem_regular
     if size_px >= 28:
         upem = h.upem_semibold
-    return float(adv) * float(size_px) / float(upem)
+    var result = float(adv) * float(size_px) / float(upem)
+    if h.adv_count >= len(h.adv_code):
+        push(h.adv_code, code)
+        push(h.adv_size, size_px)
+        push(h.adv_val, result)
+    else:
+        h.adv_code[h.adv_count] = code
+        h.adv_size[h.adv_count] = size_px
+        h.adv_val[h.adv_count] = result
+    h.adv_count = h.adv_count + 1
+    return result
 
 dfn _wt_glyph(h: WinText, atlas: GlyphAtlas, code: Int, size_px: Int, subbin: Int) -> Int:
     var key = code * 4 + subbin
@@ -225,15 +252,15 @@ dfn _wt_glyph(h: WinText, atlas: GlyphAtlas, code: Int, size_px: Int, subbin: In
     if slot >= 0:
         return slot
     var face = _wt_face_for(h, size_px)
-    var gid = _wt_glyph_index(face, code)
-    var ids = _wt_zero(2)
+    var gid = _wt_glyph_index(h, face, code)
+    var ids = _wt_scratch(h, 64, 2)
     [unlock-memory-partial]:
         @store_u16(ids, gid)
-    var adv = _wt_zero(4)
+    var adv = _wt_scratch(h, 72, 4)
     [unlock-memory-partial]:
         @store_f32(adv, win_text_advance(h, code, size_px))
-    var offsets = _wt_zero(8)
-    var run = _wt_zero(48)
+    var offsets = _wt_scratch(h, 80, 8)
+    var run = _wt_scratch(h, 96, 48)
     _wt_w64(run, 0, face)
     [unlock-memory-partial]:
         @store_f32(@pfrombits(@pbits(run) + 8), float(size_px))
@@ -241,18 +268,18 @@ dfn _wt_glyph(h: WinText, atlas: GlyphAtlas, code: Int, size_px: Int, subbin: In
     _wt_w64(run, 16, _wt_bits(ids))
     _wt_w64(run, 24, _wt_bits(adv))
     _wt_w64(run, 32, _wt_bits(offsets))
-    var matrix = _wt_zero(24)
+    var matrix = _wt_scratch(h, 144, 24)
     [unlock-memory-partial]:
         @store_f32(matrix, 1.0)
         @store_f32(@pfrombits(@pbits(matrix) + 12), 1.0)
-    var out = _wt_zero(8)
+    var out = _wt_scratch(h, 168, 8)
     var hr = 0
     [unlock-memory-partial]:
         hr = @call_ptr(@pfrombits(_wt_vt(h.factory, 31)), h.factory, run, matrix, 5, 0, 2, 1, float(subbin) * 0.25, 0.0, out)
     if _wt_u32(hr) != 0:
         return 0 - 1
     var analysis = _wt_r64(out, 0)
-    var bounds = _wt_zero(16)
+    var bounds = _wt_scratch(h, 176, 16)
     [unlock-memory-partial]:
         hr = @call_ptr(@pfrombits(_wt_vt(analysis, 3)), analysis, 0, bounds)
     if _wt_u32(hr) != 0:
@@ -281,7 +308,7 @@ dfn _wt_glyph(h: WinText, atlas: GlyphAtlas, code: Int, size_px: Int, subbin: In
         i = i + 1
     return atlas_insert(atlas, key, size_px, bw, bh, left, 0 - top, alpha, bw)
 
-dfn win_text_add(h: WinText, atlas: GlyphAtlas, lane: GlyphLane, x: Float, baseline: Float, size_px: Int, s: Str, c: Color) -> Float:
+dfn win_text_add(h: WinText, atlas: GlyphAtlas, lane: GlyphLane, x: Float, baseline: Float, size_px: Int, s: Str, c: Int) -> Float:
     if h.ok == false:
         return 0.0
     var pen = x

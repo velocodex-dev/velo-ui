@@ -1,0 +1,73 @@
+// Unified window API proof: one source, backend chosen by the
+// compilation target (Vulkan swapchain + X11 here, D3D12 on
+// Windows). Run headless on Linux under Xvfb with a Vulkan ICD
+// (Lavapipe); pixel readback is Linux-only, so the pixel checks
+// are skipped where window_read_pixel returns -1.
+import "../src/ui"
+import "std:os"
+
+var passed = 0
+
+dfn check(cond: Bool, msg: Str) -> Unit:
+    if not cond:
+        panic("FAIL: " + msg)
+    passed = passed + 1
+
+var win = window_open(720, 420, "velo-ui window test")
+if not win.ok:
+    println(win.error)
+    panic("window_open failed")
+println("adapter: " + win.adapter)
+check(win.width == 720 and win.height == 420, "window size")
+check(window_text_measure(win, 20, "Hello") > 0.0, "text measure")
+
+// one solid teal RGBA image, drawn through the image lane
+var pixels = make_array(0, 0)
+var pix_i = 0
+while pix_i < 64 * 64:
+    push(pixels, 14)
+    push(pixels, 169)
+    push(pixels, 143)
+    push(pixels, 255)
+    pix_i = pix_i + 1
+
+var frames = 0
+while frames < 30 and window_frame(win):
+    window_quad(win, 60.0, 60.0, 300.0, 200.0, 20.0, color_rgb(79, 93, 255))
+    window_text_centered(win, 210.0, 120.0, 28, "Hello, Velo", color_rgb(255, 255, 255))
+    window_text(win, 90.0, 160.0, 16, "one window API", color_rgb(255, 255, 255))
+    window_image(win, 460.0, 120.0, 120.0, 120.0, pixels, 64, 64)
+    if not window_present(win):
+        println(win.error)
+        panic("window_present failed")
+    frames = frames + 1
+check(frames == 30, "30 frames")
+check(win.presented == 30, "presented count")
+check(win.max_quads == 1 and win.max_glyphs > 10, "lane counts")
+sleep_ms(120)
+var tile = window_read_pixel(win, 200, 220)
+var image_px = window_read_pixel(win, 520, 180)
+if tile >= 0:
+    println("tile rgba=" + str(tile & 255) + "," + str((tile >> 8) & 255) + "," + str((tile >> 16) & 255))
+    check((tile & 255) >= 74 and (tile & 255) <= 84, "tile red")
+    check(((tile >> 16) & 255) >= 250, "tile blue")
+    var white_ink = 0
+    var sy = 90
+    while sy < 130:
+        var sx = 85
+        while sx < 320:
+            var sp = window_read_pixel(win, sx, sy)
+            if sp >= 0 and (sp & 255) > 200 and ((sp >> 8) & 255) > 200 and ((sp >> 16) & 255) > 200:
+                white_ink = white_ink + 1
+            sx = sx + 1
+        sy = sy + 1
+    println("white ink=" + str(white_ink))
+    check(white_ink > 40, "text ink present")
+if image_px >= 0:
+    println("image rgba=" + str(image_px & 255) + "," + str((image_px >> 8) & 255) + "," + str((image_px >> 16) & 255))
+    check((image_px & 255) <= 30, "image red")
+    check(((image_px >> 8) & 255) >= 150 and ((image_px >> 8) & 255) <= 185, "image green")
+    check(((image_px >> 16) & 255) >= 125 and ((image_px >> 16) & 255) <= 160, "image blue")
+window_close(win)
+check(win.closed, "closed")
+println("velo-ui window PASS " + str(passed) + " checks")
