@@ -62,6 +62,10 @@ struct ShapedText:
     y_offset: [Float]
     width: Float
 
+dfn _th_null() -> Ptr:
+    [unlock-memory-partial]:
+        return @pfrombits(0)
+
 dfn _th_zero(n: Int) -> Ptr:
     var p = @alloc(n)
     [unlock-memory-partial]:
@@ -108,7 +112,7 @@ dfn _th_r64(p: Int, off: Int) -> Int:
 // Open a font file (TTF/OTF) for shaping + rasterizing.
 // host.ok is false when HarfBuzz/FreeType or the font is missing.
 dfn text_host_open(font_path: Str) -> TextHost:
-    var h = TextHost(false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, @alloc(0), 0, @alloc(0), make_array(0, 0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), 0, 0.0)
+    var h = TextHost(false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, _th_null(), 0, _th_null(), make_array(0, 0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), 0, 0.0)
     var hb = @dlopen("libharfbuzz.so.0")
     var ft = @dlopen("libfreetype.so.6")
     var hb_bits = 0
