@@ -1,0 +1,109 @@
+// Wayland present proof: velo-ui quad lane + glyph lane ->
+// xdg-shell toplevel (window_wayland host) ->
+// VK_KHR_wayland_surface swapchain, glyph draw sampling the R8
+// atlas shaped by the text host.
+// Headless in the VM: Weston headless backend + Mesa Lavapipe.
+// On a desktop the same code presents on the real compositor/GPU.
+import "pkg:velo-ui/window_wayland"
+import "std:os"
+import "std:str"
+
+var win = wl_open(720, 420, "velo-ui wayland")
+if win.display == 0:
+    println("wl_open failed (no compositor or no xdg_wm_base)")
+    @exit(1)
+println("wayland globals=" + str(win.globals_seen) + " configured=" + str(win.configured) + " size=" + str(win.width) + "x" + str(win.height) + " seat_caps=" + str(win.seat_caps) + " pointer=" + str(win.pointer != 0) + " keyboard=" + str(win.keyboard != 0) + " touch=" + str(win.touch != 0))
+if not win.configured:
+    println("no configure received")
+    @exit(1)
+
+var sc = vk_swapchain_open_wayland(win.display, win.surface, win.width, win.height)
+if sc.gpu.device == 0 or sc.swapchain == 0:
+    println("wayland swapchain open failed: " + gpu_err_name(sc.gpu.last_error) + " result=" + str(sc.last_result))
+    @exit(1)
+println("device: " + sc.gpu.device_name)
+println("swapchain " + str(sc.width) + "x" + str(sc.height) + " format=" + str(sc.format) + " images=" + str(len(sc.images)))
+
+var frame_target = 90
+var (frames_ok, frames_env) = parse_int(getenv_or("VELO_WL_FRAMES", "90"))
+if frames_ok and frames_env > 0:
+    frame_target = frames_env
+var host = text_host_open("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+if not host.ok:
+    host = text_host_open("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf")
+if not host.ok:
+    println("text host failed (no HarfBuzz/FreeType or font)")
+    @exit(1)
+var atlas = atlas_new(1024, 1024)
+var lane = glyph_lane_new()
+// Ui is created once and reused every frame: ui_begin_frame only
+// resets the lane counts (capacity is kept), so no new frame is
+// allocated per frame.
+var u = ui_new(float(sc.width))
+var clicks = 0
+var keys = 0
+var motions = 0
+var touches = 0
+var typed_parts = make_array(0, "")
+var enters = 0
+var frames = 0
+var t0 = @time_ms()
+while frames < frame_target:
+    ui_begin_frame(u, float(sc.width))
+    frame_quad(u.frame, 68.0, 70.0, 600.0, 300.0, 28.0, color_rgba(194, 202, 217, 160))
+    frame_quad(u.frame, 52.0, 52.0, 600.0, 300.0, 28.0, color_rgba(255, 255, 255, 160))
+    frame_quad(u.frame, 60.0, 60.0, 600.0, 300.0, 28.0, color_rgb(233, 237, 244))
+    frame_text(u.frame, 100.0, 92.0, 28.0, "Velocodex")
+    frame_text(u.frame, 100.0, 140.0, 20.0, "Count: " + str(clicks + keys))
+    frame_quad(u.frame, 100.0, 190.0, 220.0, 64.0, 18.0, color_rgb(79, 93, 255))
+    frame_quad(u.frame, 100.0, 290.0, 420.0, 22.0, 11.0, color_rgb(210, 217, 230))
+    frame_quad(u.frame, 100.0, 290.0, float(40 + clicks * 40 + keys * 20), 22.0, 11.0, color_rgb(14, 169, 143))
+    frame_text(u.frame, 100.0, 322.0, 15.0, "glyph atlas sampled in the swapchain present")
+    var instances = frame_instances(u.frame)
+    atlas_add_frame(atlas, host, u.frame, lane, color_rgb(20, 24, 40))
+    atlas_add_run(atlas, host, lane, 124.0, 208.0, 24, "+1", color_rgb(255, 255, 255))
+    var glyphs = glyph_lane_instances(lane)
+    var version = atlas_version(atlas)
+    if not vk_swapchain_present_glyphs(sc, 233.0 / 255.0, 237.0 / 255.0, 244.0 / 255.0, instances, frame_quad_count(u.frame), glyphs, glyph_lane_count(lane), atlas.alpha, atlas.width, atlas.height, version):
+        println("present failed: " + gpu_err_name(sc.gpu.last_error) + " result=" + str(sc.last_result))
+        @exit(1)
+    var poll_rc = wl_poll(win)
+    var ei = 0
+    while ei < wl_event_count(win):
+        var kind = wl_event_kind(win, ei)
+        if kind == WL_EV_POINTER_ENTER or kind == WL_EV_KEY_ENTER:
+            enters = enters + 1
+            println("input enter kind=" + str(kind) + " x=" + str(wl_event_x(win, ei)) + " y=" + str(wl_event_y(win, ei)))
+        if kind == WL_EV_POINTER_MOTION:
+            motions = motions + 1
+        if kind == WL_EV_POINTER_BUTTON:
+            println("input button code=" + str(wl_event_code(win, ei)) + " state=" + str(wl_event_state(win, ei)) + " x=" + str(wl_event_x(win, ei)) + " y=" + str(wl_event_y(win, ei)))
+            if wl_event_state(win, ei) == WL_PRESSED:
+                clicks = clicks + 1
+        if kind == WL_EV_KEY:
+            println("input key code=" + str(wl_event_code(win, ei)) + " state=" + str(wl_event_state(win, ei)) + " keysym=" + str(wl_event_keysym(win, ei)) + " name=" + wl_keysym_name(win, wl_event_keysym(win, ei)) + " text=" + wl_event_text(win, ei))
+            if wl_event_state(win, ei) == WL_PRESSED:
+                keys = keys + 1
+                push(typed_parts, wl_event_text(win, ei))
+        if kind == WL_EV_TOUCH_DOWN or kind == WL_EV_TOUCH_UP or kind == WL_EV_TOUCH_MOTION or kind == WL_EV_TOUCH_CANCEL:
+            println("input touch kind=" + str(kind) + " id=" + str(wl_event_code(win, ei)) + " state=" + str(wl_event_state(win, ei)) + " x=" + str(wl_event_x(win, ei)) + " y=" + str(wl_event_y(win, ei)) + " active=" + str(win.touch_active))
+            if kind == WL_EV_TOUCH_DOWN:
+                touches = touches + 1
+                clicks = clicks + 1
+        if kind == WL_EV_POINTER_AXIS:
+            println("input axis code=" + str(wl_event_code(win, ei)) + " value=" + str(wl_event_x(win, ei)))
+        ei = ei + 1
+    wl_events_clear(win)
+    if poll_rc == 0 - 2:
+        println("toplevel closed by compositor")
+        frames = frame_target
+    frames = frames + 1
+    @sleep_ms(16)
+var dt = @time_ms() - t0
+println("frames presented=" + str(sc.frames_presented) + " recreates=" + str(sc.recreates) + " in " + str(dt) + " ms")
+println("input summary enters=" + str(enters) + " motions=" + str(motions) + " clicks=" + str(clicks) + " keys=" + str(keys) + " touches=" + str(touches) + " typed=" + join(typed_parts, "") + " keymap_ok=" + str(win.keymap_ok) + " pointer_focus=" + str(win.pointer_focus) + " keyboard_focus=" + str(win.keyboard_focus) + " pointer=" + str(win.pointer_x) + "," + str(win.pointer_y))
+println("atlas uploads=" + str(sc.atlas_uploads) + " glyphs=" + str(glyph_lane_count(lane)))
+vk_swapchain_close(sc)
+wl_close(win)
+text_host_close(host)
+println("wayland swapchain present OK")
