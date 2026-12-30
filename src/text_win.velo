@@ -28,6 +28,10 @@ struct WinText:
     adv_val: [Float]
     adv_count: Int
 
+dfn _wt_null() -> Ptr:
+    [unlock-memory-partial]:
+        return @pfrombits(0)
+
 dfn _wt_zero(n: Int) -> Ptr:
     var p = @alloc(n)
     [unlock-memory-partial]:
@@ -35,7 +39,7 @@ dfn _wt_zero(n: Int) -> Ptr:
     return p
 
 dfn _wt_scratch(h: WinText, off: Int, n: Int) -> Ptr:
-    var out = @alloc(0)
+    var out = _wt_null()
     [unlock-memory-partial]:
         out = @pfrombits(@pbits(h.scratch) + off)
         @memset(out, 0, n)
