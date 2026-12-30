@@ -217,6 +217,10 @@ const WL_RELEASED = 0
 var _wl_s_malloc = 0
 var _wl_s_free = 0
 
+dfn _wl_null() -> Ptr:
+    [unlock-memory-partial]:
+        return @pfrombits(0)
+
 dfn _wl_zero(n: Int) -> Ptr:
     if _wl_s_malloc == 0:
         var libc = @dlopen("libc.so.6")
@@ -227,7 +231,7 @@ dfn _wl_zero(n: Int) -> Ptr:
         bits = @call_ptr(@pfrombits(_wl_s_malloc), n)
         @memset(@pfrombits(bits), 0, n)
         return @pfrombits(bits)
-    return @alloc(0)
+    return _wl_null()
 
 dfn _wl_free_bits(bits: Int) -> Unit:
     if bits != 0 and _wl_s_free != 0:
