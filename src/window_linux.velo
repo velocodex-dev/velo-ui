@@ -56,6 +56,10 @@ struct XWindow:
     fb: Ptr
     fb_cap: Int
 
+dfn xw_null() -> Ptr:
+    [unlock-memory-partial]:
+        return @pfrombits(0)
+
 dfn xw_zero(n: Int) -> Ptr:
     var p = @alloc(n)
     [unlock-memory-partial]:
@@ -70,10 +74,10 @@ dfn xw_sym(lib: Ptr, name: Str) -> Int:
     return bits
 
 dfn x11_empty(width: Int, height: Int) -> XWindow:
-    return XWindow(0, 0, 0, 0, width, height, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, "", 0, false, xw_zero(256), xw_zero(0), 0)
+    return XWindow(0, 0, 0, 0, width, height, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, "", 0, false, xw_zero(256), xw_null(), 0)
 
 dfn x11_open(width: Int, height: Int, title: Str) -> XWindow:
-    var w = XWindow(0, 0, 0, 0, width, height, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, "", 0, false, xw_zero(256), xw_zero(0), 0)
+    var w = XWindow(0, 0, 0, 0, width, height, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, "", 0, false, xw_zero(256), xw_null(), 0)
     var lib = @dlopen("libX11.so.6")
     [unlock-memory-partial]:
         w.lib = @pbits(lib)
@@ -281,8 +285,8 @@ dfn x11_poll_input(w: XWindow) -> Unit:
                     w.input_click_x = ex
                     w.input_click_y = ey
         if etype == 2:
-            var buf = @alloc(0)
-            var keysym_p = @alloc(0)
+            var buf = xw_null()
+            var keysym_p = xw_null()
             [unlock-memory-partial]:
                 buf = @pfrombits(@pbits(w.scratch) + 192)
                 keysym_p = @pfrombits(@pbits(w.scratch) + 224)
