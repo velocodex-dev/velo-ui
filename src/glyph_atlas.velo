@@ -32,11 +32,19 @@ struct GlyphLane:
     g: [Int]
     b: [Int]
     a: [Int]
+    clipx: [Float]
+    clipy: [Float]
+    clipw: [Float]
+    cliph: [Float]
     gcount: Int
     inst: [Float]
+    cur_clip_x: Float
+    cur_clip_y: Float
+    cur_clip_w: Float
+    cur_clip_h: Float
 
 dfn glyph_lane_new() -> GlyphLane:
-    return GlyphLane(make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0.0))
+    return GlyphLane(make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), 0, make_array(0, 0.0), 0.0, 0.0, 0.0, 0.0)
 
 // Count-clear like frame_clear: capacity survives the frame and
 // glyph_lane_push writes by index, so a steady frame allocates
@@ -44,22 +52,42 @@ dfn glyph_lane_new() -> GlyphLane:
 // arena reclaim and leaks).
 dfn glyph_lane_clear(lane: GlyphLane) -> Unit:
     lane.gcount = 0
+    lane.cur_clip_x = 0.0
+    lane.cur_clip_y = 0.0
+    lane.cur_clip_w = 0.0
+    lane.cur_clip_h = 0.0
+
+// Per-instance rectangular clip, captured by every glyph pushed
+// while it is set (atlas_add_run goes through glyph_lane_push).
+// Clip w or h <= 0 means no clip, same contract as frame_clip.
+dfn glyph_lane_clip(lane: GlyphLane, x: Float, y: Float, w: Float, h: Float) -> Unit:
+    lane.cur_clip_x = x
+    lane.cur_clip_y = y
+    lane.cur_clip_w = w
+    lane.cur_clip_h = h
+
+dfn glyph_lane_clip_clear(lane: GlyphLane) -> Unit:
+    lane.cur_clip_x = 0.0
+    lane.cur_clip_y = 0.0
+    lane.cur_clip_w = 0.0
+    lane.cur_clip_h = 0.0
 
 dfn glyph_lane_count(lane: GlyphLane) -> Int:
     return lane.gcount
 
-// Borrowed reusable buffer, like frame_instances. Pack the glyph lane into the flat 12-float instance format every
-// GPU host presents (x, y, w, h, u0, v0, u1, v1, r, g, b, a;
-// colors 0..1). Pair with atlas_version for the present call.
+// Borrowed reusable buffer, like frame_instances. Pack the glyph lane into the flat 16-float instance format every
+// GPU host presents (x, y, w, h, u0, v0, u1, v1, r, g, b, a,
+// clip x, y, w, h; colors 0..1, clip w or h <= 0 = no clip).
+// Pair with atlas_version for the present call.
 dfn glyph_lane_instances(lane: GlyphLane) -> [Float]:
-    var need = lane.gcount * 12
+    var need = lane.gcount * 16
     while len(lane.inst) > need:
         pop(lane.inst)
     while len(lane.inst) < need:
         push(lane.inst, 0.0)
     var i = 0
     while i < lane.gcount:
-        var o = i * 12
+        var o = i * 16
         lane.inst[o] = lane.x[i]
         lane.inst[o + 1] = lane.y[i]
         lane.inst[o + 2] = lane.w[i]
@@ -72,6 +100,10 @@ dfn glyph_lane_instances(lane: GlyphLane) -> [Float]:
         lane.inst[o + 9] = float(lane.g[i]) / 255.0
         lane.inst[o + 10] = float(lane.b[i]) / 255.0
         lane.inst[o + 11] = float(lane.a[i]) / 255.0
+        lane.inst[o + 12] = lane.clipx[i]
+        lane.inst[o + 13] = lane.clipy[i]
+        lane.inst[o + 14] = lane.clipw[i]
+        lane.inst[o + 15] = lane.cliph[i]
         i = i + 1
     return lane.inst
 
@@ -249,6 +281,10 @@ dfn glyph_lane_push(lane: GlyphLane, a: GlyphAtlas, slot: Int, pen_x: Float, bas
         push(lane.g, color_g(c))
         push(lane.b, color_b(c))
         push(lane.a, color_a(c))
+        push(lane.clipx, lane.cur_clip_x)
+        push(lane.clipy, lane.cur_clip_y)
+        push(lane.clipw, lane.cur_clip_w)
+        push(lane.cliph, lane.cur_clip_h)
     else:
         lane.x[i] = px
         lane.y[i] = py
@@ -262,6 +298,10 @@ dfn glyph_lane_push(lane: GlyphLane, a: GlyphAtlas, slot: Int, pen_x: Float, bas
         lane.g[i] = color_g(c)
         lane.b[i] = color_b(c)
         lane.a[i] = color_a(c)
+        lane.clipx[i] = lane.cur_clip_x
+        lane.clipy[i] = lane.cur_clip_y
+        lane.clipw[i] = lane.cur_clip_w
+        lane.cliph[i] = lane.cur_clip_h
     lane.gcount = i + 1
     return true
 

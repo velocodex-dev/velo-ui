@@ -18,7 +18,14 @@ if not win.ok:
     println(win.error)
     panic("window_open failed")
 println("adapter: " + win.adapter)
-check(win.width == 720 and win.height == 420, "window size")
+check(win.width == 720 and win.height == 420, "window size logical")
+println(f"dpi={window_dpi(win)} scale={window_scale_str(win)} scale_milli={window_scale_milli(win)} logical={win.width}x{win.height} physical={window_physical_width(win)}x{window_physical_height(win)}")
+check(window_dpi(win) >= 48 and window_scale(win) >= 0.5, "dpi/scale sane")
+check(window_scale_milli(win) >= 500 and window_scale_milli(win) <= 5000, "scale_milli sane")
+check(len(window_scale_str(win)) >= 5, "scale_str formatted")
+check(win.width >= WINDOW_MIN_LOGICAL_W and win.height >= WINDOW_MIN_LOGICAL_H, "logical size at/above minimum")
+check(window_physical_width(win) == int(float(win.width) * window_scale(win) + 0.5), "physical width = logical * scale")
+check(window_physical_height(win) == int(float(win.height) * window_scale(win) + 0.5), "physical height = logical * scale")
 check(window_text_measure(win, 20, "Hello") > 0.0, "text measure")
 
 // one solid teal RGBA image, drawn through the image lane
@@ -43,6 +50,17 @@ while frames < 30 and window_frame(win):
     frames = frames + 1
 check(frames == 30, "30 frames")
 check(win.presented == 30, "presented count")
+// Phase 7 input surface: no synthetic X events here, so the
+// release/wheel/resize fields must sit at their defaults and
+// the held state must be up. Live event delivery is exercised
+// by velo-carve's scripted runtime example at the runtime
+// layer; X11 ButtonRelease/wheel/ConfigureNotify decoding is
+// in x11_poll_input.
+check(not window_mouse_down(win), "mouse not held")
+check(not window_released(win), "no release pending")
+check(window_scroll(win) == 0, "no wheel delta")
+check(not window_resized(win), "no resize pending")
+check(not window_dragging(win) and window_drag_kind(win) == WINDOW_DRAG_NONE, "no live drag at rest")
 check(win.max_quads == 1 and win.max_glyphs > 10, "lane counts")
 sleep_ms(120)
 var tile = window_read_pixel(win, 200, 220)
@@ -68,6 +86,69 @@ if image_px >= 0:
     check((image_px & 255) <= 30, "image red")
     check(((image_px >> 8) & 255) >= 150 and ((image_px >> 8) & 255) <= 185, "image green")
     check(((image_px >> 16) & 255) >= 125 and ((image_px >> 16) & 255) <= 160, "image blue")
+// Ordered segments: white text under an opaque dialog quad
+// declared after window_segment_mark must not render on top of
+// the dialog (the Windows dialog-text bug). Scan the text area
+// for white ink after the segmented present.
+if window_frame(win):
+    window_quad(win, 60.0, 60.0, 300.0, 200.0, 20.0, color_rgb(79, 93, 255))
+    window_text(win, 90.0, 160.0, 28, "under dialog", color_rgb(255, 255, 255))
+    window_segment_mark(win)
+    check(frame_segment_count(win.frame) == 1, "segment boundary recorded")
+    check(frame_segment_quad_end(win.frame, 0) == 1, "segment quad end")
+    check(frame_segment_glyph_end(win.frame, 0) > 0, "segment glyph end counts lane")
+    window_quad(win, 60.0, 60.0, 300.0, 200.0, 20.0, color_rgb(200, 30, 30))
+    if not window_present(win):
+        println(win.error)
+        panic("segmented window_present failed")
+    check(win.presented == 31, "segmented frame presented")
+    sleep_ms(120)
+    var dialog_px = window_read_pixel(win, 210, 160)
+    if dialog_px >= 0:
+        check((dialog_px & 255) >= 180 and ((dialog_px >> 16) & 255) <= 60, "dialog quad covers text area")
+        var ink_over = 0
+        var dy = 130
+        while dy < 175:
+            var dx = 85
+            while dx < 320:
+                var dp = window_read_pixel(win, dx, dy)
+                if dp >= 0 and (dp & 255) > 200 and ((dp >> 8) & 255) > 200 and ((dp >> 16) & 255) > 200:
+                    ink_over = ink_over + 1
+                dx = dx + 1
+            dy = dy + 1
+        check(ink_over == 0, "no text ink over dialog")
+// Triangle lane on the live swapchain: a red icon tri must
+// actually present (the invisible-icons gap), and a dialog
+// quad declared after window_segment_mark must cover it.
+var tri_frames = 0
+while tri_frames < 3 and window_frame(win):
+    window_tri(win, 100.0, 320.0, 200.0, 220.0, 300.0, 320.0, color_rgb(255, 0, 0))
+    if not window_present(win):
+        println(win.error)
+        panic("tri window_present failed")
+    tri_frames = tri_frames + 1
+check(tri_frames == 3 and win.presented == 34, "tri frames presented")
+sleep_ms(120)
+var tri_px = window_read_pixel(win, 200, 290)
+if tri_px >= 0:
+    println("tri rgba=" + str(tri_px & 255) + "," + str((tri_px >> 8) & 255) + "," + str((tri_px >> 16) & 255))
+    check((tri_px & 255) >= 240 and ((tri_px >> 8) & 255) <= 20 and ((tri_px >> 16) & 255) <= 20, "tri icon visible on swapchain")
+var covered_frames = 0
+while covered_frames < 3 and window_frame(win):
+    window_tri(win, 100.0, 320.0, 200.0, 220.0, 300.0, 320.0, color_rgb(255, 0, 0))
+    window_segment_mark(win)
+    if covered_frames == 0:
+        check(frame_segment_tri_end(win.frame, 0) == 3, "segment tri end counts vertices")
+    window_quad(win, 60.0, 200.0, 300.0, 160.0, 20.0, color_rgb(30, 30, 200))
+    if not window_present(win):
+        println(win.error)
+        panic("segmented tri window_present failed")
+    covered_frames = covered_frames + 1
+check(covered_frames == 3 and win.presented == 37, "segmented tri frames presented")
+sleep_ms(120)
+var covered_px = window_read_pixel(win, 200, 290)
+if covered_px >= 0:
+    check((covered_px & 255) <= 60 and ((covered_px >> 16) & 255) >= 180, "dialog quad covers tri icon")
 window_close(win)
 check(win.closed, "closed")
 println("velo-ui window PASS " + str(passed) + " checks")

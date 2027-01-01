@@ -18,9 +18,51 @@
 // HarfBuzz/FreeType text on Linux (x64 and ARM64). User code never
 // imports a platform module and never names a backend. Quads,
 // glyph text and one RGBA image texture are declared per frame
-// and presented in one instanced draw per lane. Input for the
+// and presented in one instanced draw per lane per ordered
+// segment (window_segment_mark; no marks = one segment). Input
+// for the
+// Sizes are LOGICAL points everywhere in this API:
+// window_open(640, 620) lays out in 640x620 points, while the
+// window and swapchain are physical device pixels at the
+// display scale (Windows GetDpiForWindow / per-monitor v2,
+// Linux Xft.dpi; window_scale/window_dpi report it, and
+// window_physical_width/height the device size). win.width/
+// win.height stay logical across resizes and DPI changes;
+// mouse/click/release coordinates arrive logical; the direct
+// window_quad/window_text/... calls take logical geometry and
+// scale it into the physical lanes, so text rasterizes at
+// native device size. Apps painting lanes directly (velo-carve
+// paint_scaled) scale by window_scale themselves. On Windows
+// the backend re-reads GetClientRect + GetDpiForWindow every
+// frame (maximize/monitor-move WM_SIZE is sent to
+// DefWindowProc, never queued), ResizeBuffers the swapchain
+// to the physical client, and enforces a 320x240 logical
+// minimum (drag clamps to it; other resizes snap back up and
+// the logical size clamps). Mouse drag-resize/move is
+// intercepted before DefWindowProc's modal sizing loop and
+// driven from the frame poll (phase 19), so intermediate
+// drag sizes relayout and paint live with no stretch;
+// window_dragging/window_drag_kind report it. Phase 20A:
+// drag-from-maximized restores into the same live drag,
+// Alt+Space Size/Move is live keyboard sizing (no modal
+// loop), the WM_DPICHANGED suggested rect applies in poll,
+// clipboard is CF_UNICODETEXT, cursor shapes cover
+// arrow/I-beam/hand/resize edges+corners, and IME
+// composition feeds window_ime_* (candidate window at the
+// reported caret). Paint and
+// pointer share one transform: physical =
+// logical * window_scale, pointer logical = physical /
+// window_scale. Log window_scale_str/window_scale_milli,
+// never the Float scale in an f-string (denormal garbage
+// observed on Windows). Input for the
 // frame (clicked/click_x/click_y, mouse_x/mouse_y, keys,
-// backspace, closed) is filled by window_frame before the body
+// backspace, closed, plus window_mouse_down/window_released/
+// window_release_x/window_release_y/window_scroll/
+// window_resized and phase 10 window_named_keys/window_mod_*
+// /window_focused accessors, window_cursor shapes,
+// window_clipboard_set/get and window_ime_*) is filled by
+// window_frame before
+// the body
 // runs. Fail-closed: window_open returns ok=false with error set
 // when no window/device/font is available, never a panic. On
 // wasm32 the host is the browser page: each presented frame is
@@ -75,6 +117,10 @@
         scratch_y: Float
         sc: D3d12Swapchain
         text: WinText
+        input_flags: Int
+        release_xy: Int
+        wheel_lines: Int
+        named_keys: Str
 
 [linux_x64]:
     struct Window:
@@ -109,6 +155,10 @@
         xw: XWindow
         sc: VkSwapchain
         host: TextHost
+        input_flags: Int
+        release_xy: Int
+        wheel_lines: Int
+        named_keys: Str
 
 [linux_arm64]:
     struct Window:
@@ -143,6 +193,10 @@
         xw: XWindow
         sc: VkSwapchain
         host: TextHost
+        input_flags: Int
+        release_xy: Int
+        wheel_lines: Int
+        named_keys: Str
 
 [wasm32]:
     struct Window:
@@ -181,20 +235,26 @@
         packet_cap: Int
         parse_pos: Int
         parse_len: Int
+        input_flags: Int
+        release_xy: Int
+        wheel_lines: Int
+        named_keys: Str
 
 // ---- platform backends: open / poll / text / present / close ----
 
 [windows_x64]:
     dfn _window_blank(width: Int, height: Int) -> Window:
-        return Window(false, width, height, 0, false, false, 0, 0, 0, 0, "", 0, "", "", color_rgb(233, 237, 244), frame_new(), glyph_lane_new(), atlas_new(1024, 1024), make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, 0, 0, 0.0, 0.0, d3d12_swapchain_empty(), WinText(false, 0, 0, 0, 0, 0, @alloc(256), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), 0))
+        return Window(false, width, height, 0, false, false, 0, 0, 0, 0, "", 0, "", "", color_rgb(233, 237, 244), frame_new(), glyph_lane_new(), atlas_new(1024, 1024), make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, 0, 0, 0.0, 0.0, d3d12_swapchain_empty(), WinText(false, 0, 0, 0, 2048, 2048, 0, 400, @alloc(256), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), 0, 0.8, 0.2, 0.72, 0, 0, 0, 0, 0, 2048), 128, 0, 0, "")
 
     dfn _window_open_impl(width: Int, height: Int, title: Str) -> Window:
         var win = _window_blank(width, height)
         win.sc = d3d12_swapchain_open(width, height, title)
         if win.sc.device == 0 or win.sc.swapchain == 0:
-            win.error = "window open failed: stage=" + win.sc.last_stage + " " + gpu_err_name(win.sc.last_error) + " hr=" + str(win.sc.last_hr)
+            win.error = "window open failed: stage=" + win.sc.last_stage + " " + gpu_err_name(win.sc.last_error) + " hr=" + str(win.sc.last_hr) + win.sc.diag
             return win
         win.adapter = win.sc.adapter_name
+        win.width = win.sc.logical_w
+        win.height = win.sc.logical_h
         win.text = win_text_open()
         if win.text.ok == false:
             win.error = "window text host failed"
@@ -203,15 +263,71 @@
         win.ok = true
         return win
 
+    dfn _window_scale_impl(win: Window) -> Float:
+        return d3d12_scale_for_dpi(win.sc.dpi)
+
+    dfn _window_scale_milli_impl(win: Window) -> Int:
+        return d3d12_scale_milli(win.sc.dpi)
+
+    dfn _window_dpi_impl(win: Window) -> Int:
+        return win.sc.dpi
+
+    dfn _window_drag_log_impl(win: Window) -> Str:
+        return d3d12_drag_log_take(win.sc)
+
+    dfn _window_physical_w_impl(win: Window) -> Int:
+        return win.sc.width
+
+    dfn _window_physical_h_impl(win: Window) -> Int:
+        return win.sc.height
+
     dfn _window_poll_impl(win: Window) -> Unit:
         d3d12_poll_input(win.sc)
-        win.mouse_x = win.sc.input_mouse_x
-        win.mouse_y = win.sc.input_mouse_y
+        // Host coordinates are physical device pixels; the app
+        // sees logical points. win.width/height track the
+        // logical size across WM_SIZE/WM_DPICHANGED.
+        win.width = win.sc.logical_w
+        win.height = win.sc.logical_h
+        win.mouse_x = d3d12_logical_size(win.sc.input_mouse_x, win.sc.dpi)
+        win.mouse_y = d3d12_logical_size(win.sc.input_mouse_y, win.sc.dpi)
         win.clicked = win.sc.input_clicked
-        win.click_x = win.sc.input_click_x
-        win.click_y = win.sc.input_click_y
+        win.click_x = d3d12_logical_size(win.sc.input_click_x, win.sc.dpi)
+        win.click_y = d3d12_logical_size(win.sc.input_click_y, win.sc.dpi)
         win.keys = win.sc.input_keys
         win.backspace = win.sc.input_backspace
+        // Held/released/wheel/named/mods/focus, packed exactly
+        // like the Linux poll. This forwarding was missing:
+        // window_released() was always false on Windows, so the
+        // runtime never dispatched click actions (toggle,
+        // segmented) and a pressed slider never released.
+        win.input_flags = 0
+        if win.sc.input_mouse_down:
+            win.input_flags = win.input_flags | 1
+        if win.sc.input_released:
+            win.input_flags = win.input_flags | 2
+            win.release_xy = _pack_release(d3d12_logical_size(win.sc.input_release_x, win.sc.dpi), d3d12_logical_size(win.sc.input_release_y, win.sc.dpi))
+        if win.sc.input_resized:
+            win.input_flags = win.input_flags | 4
+        win.wheel_lines = win.sc.input_scroll
+        win.named_keys = win.sc.input_named
+        if (win.sc.input_mods & 1) != 0:
+            win.input_flags = win.input_flags | 8
+        if (win.sc.input_mods & 2) != 0:
+            win.input_flags = win.input_flags | 16
+        if (win.sc.input_mods & 4) != 0:
+            win.input_flags = win.input_flags | 32
+        if (win.sc.input_mods & 8) != 0:
+            win.input_flags = win.input_flags | 64
+        if win.sc.input_focus:
+            win.input_flags = win.input_flags | 128
+        // Live drag-resize/move (phase 19): the backend drives
+        // the drag from its poll, so this frame already carries
+        // the intermediate logical size above; bits 256/512
+        // report the drag for logging/animation decisions.
+        if d3d12_drag_kind(win.sc) == 1:
+            win.input_flags = win.input_flags | 256
+        if d3d12_drag_kind(win.sc) == 2:
+            win.input_flags = win.input_flags | 512
         win.closed = win.sc.input_closed
         d3d12_input_clear(win.sc)
 
@@ -221,24 +337,68 @@
     dfn _window_measure_impl(win: Window, size_px: Int, s: Str) -> Float:
         return win_text_measure(win.text, size_px, s)
 
+    dfn _window_text_host_impl(win: Window) -> TextHost:
+        return TextHost(win.text.ok, win.text)
+
     dfn _window_present_impl(win: Window) -> Bool:
         var quads = frame_instances(win.frame)
         var glyphs = glyph_lane_instances(win.lane)
-        var ok = d3d12_present_quads_glyphs_image(win.sc, float(color_r(win.bg)) / 255.0, float(color_g(win.bg)) / 255.0, float(color_b(win.bg)) / 255.0, quads, frame_quad_count(win.frame), glyphs, glyph_lane_count(win.lane), win.atlas.alpha, win.atlas.width, win.atlas.height, atlas_version(win.atlas), win.image_lane, win.image_count, win.image_pixels, win.image_w, win.image_h, win.image_version)
+        var ok = d3d12_present_quads_glyphs_image_segmented_glass(win.sc, float(color_r(win.bg)) / 255.0, float(color_g(win.bg)) / 255.0, float(color_b(win.bg)) / 255.0, quads, frame_quad_count(win.frame), glyphs, glyph_lane_count(win.lane), win.atlas.alpha, win.atlas.width, win.atlas.height, atlas_version(win.atlas), win.image_lane, win.image_count, win.image_pixels, win.image_w, win.image_h, win.image_version, frame_segment_quad_ends(win.frame), frame_segment_glyph_ends(win.frame), frame_segment_tri_ends(win.frame), frame_segment_count(win.frame), frame_tri_instances(win.frame), frame_tri_count(win.frame), frame_glass_instances(win.frame), frame_glass_count(win.frame), frame_glass_quad_indices(win.frame), frame_glass_glyph_indices(win.frame), frame_glass_tri_indices(win.frame))
         if not ok:
-            win.error = "present failed: stage=" + win.sc.last_stage + " " + gpu_err_name(win.sc.last_error) + " hr=" + str(win.sc.last_hr)
+            win.error = "present failed: stage=" + win.sc.last_stage + " " + gpu_err_name(win.sc.last_error) + " hr=" + str(win.sc.last_hr) + win.sc.diag
         win.presented = win.sc.presented
         return ok
 
     dfn _window_read_pixel_impl(win: Window, x: Int, y: Int) -> Int:
         return 0 - 1
 
+    dfn _window_glass_active_impl(win: Window) -> Bool:
+        return win.sc.glass_active
+
+    dfn _window_glass_fallbacks_impl(win: Window) -> Int:
+        return win.sc.glass_fallbacks
+
+    // Clipboard CF_UNICODETEXT, cursor shapes and IME
+    // composition (phase 20A, velo-gpu d3d12 host): copy/
+    // paste/cut chords in the framework resolve against the
+    // real Windows clipboard, the element cursor hint sets
+    // I-beam/hand/resize shapes (border hover/drag wins),
+    // and WM_IME_COMPOSITION feeds the composition model.
+    dfn _window_clipboard_set_impl(win: Window, text: Str) -> Bool:
+        return d3d12_clipboard_set(win.sc, text)
+
+    dfn _window_clipboard_get_impl(win: Window) -> Str:
+        return d3d12_clipboard_get(win.sc)
+
+    dfn _window_cursor_impl(win: Window, shape: Int) -> Bool:
+        return d3d12_cursor_set(win.sc, shape)
+
+    dfn _window_ime_active_impl(win: Window) -> Bool:
+        return d3d12_ime_active(win.sc)
+
+    dfn _window_ime_preedit_impl(win: Window) -> Str:
+        return d3d12_ime_preedit(win.sc)
+
+    dfn _window_ime_cursor_impl(win: Window) -> Int:
+        return d3d12_ime_cursor(win.sc)
+
+    dfn _window_ime_commit_impl(win: Window) -> Str:
+        return d3d12_ime_commit_take(win.sc)
+
+    dfn _window_ime_caret_impl(win: Window, x: Int, y: Int, h: Int) -> Bool:
+        var s = _window_scale_impl(win)
+        return d3d12_ime_set_caret(win.sc, int(float(x) * s + 0.5), int(float(y) * s + 0.5), int(float(h) * s + 0.5))
+
+    dfn _window_host_log_impl(win: Window) -> Str:
+        return d3d12_host_log_take(win.sc)
+
     dfn _window_close_impl(win: Window) -> Unit:
+        win_text_close(win.text)
         d3d12_swapchain_close(win.sc)
 
 [linux_x64]:
     dfn _window_blank(width: Int, height: Int) -> Window:
-        return Window(false, width, height, 0, false, false, 0, 0, 0, 0, "", 0, "", "", color_rgb(233, 237, 244), frame_new(), glyph_lane_new(), atlas_new(1024, 1024), make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, 0, 0, 0.0, 0.0, x11_empty(width, height), vk_swapchain_empty(), text_host_open(""))
+        return Window(false, width, height, 0, false, false, 0, 0, 0, 0, "", 0, "", "", color_rgb(233, 237, 244), frame_new(), glyph_lane_new(), atlas_new(1024, 1024), make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, 0, 0, 0.0, 0.0, x11_empty(width, height), vk_swapchain_empty(), text_host_open(""), 128, 0, 0, "")
 
     dfn _window_open_impl(width: Int, height: Int, title: Str) -> Window:
         var win = _window_blank(width, height)
@@ -246,7 +406,7 @@
         if win.xw.display == 0:
             win.error = "window open failed: no X11 display (DISPLAY unset or libX11 missing)"
             return win
-        win.sc = vk_swapchain_open(win.xw.display, win.xw.window, width, height)
+        win.sc = vk_swapchain_open(win.xw.display, win.xw.window, win.xw.width, win.xw.height)
         if win.sc.gpu.device == 0 or win.sc.swapchain == 0:
             win.error = "window open failed: Vulkan swapchain " + gpu_err_name(win.sc.gpu.last_error) + " result=" + str(win.sc.last_result)
             x11_close(win.xw)
@@ -265,15 +425,59 @@
         win.ok = true
         return win
 
+    dfn _window_scale_impl(win: Window) -> Float:
+        return x11_scale(win.xw)
+
+    dfn _window_scale_milli_impl(win: Window) -> Int:
+        if win.xw.dpi_milli <= 0:
+            return 1000
+        return win.xw.dpi_milli / 96
+
+    dfn _window_dpi_impl(win: Window) -> Int:
+        return x11_dpi(win.xw)
+
+    dfn _window_drag_log_impl(win: Window) -> Str:
+        return ""
+
+    dfn _window_physical_w_impl(win: Window) -> Int:
+        return win.xw.width
+
+    dfn _window_physical_h_impl(win: Window) -> Int:
+        return win.xw.height
+
     dfn _window_poll_impl(win: Window) -> Unit:
         x11_poll_input(win.xw)
-        win.mouse_x = win.xw.input_mouse_x
-        win.mouse_y = win.xw.input_mouse_y
+        // Host coordinates are physical device pixels; the app
+        // sees logical points at the Xft.dpi scale.
+        win.width = win.xw.logical_w
+        win.height = win.xw.logical_h
+        win.mouse_x = x11_logical(win.xw.input_mouse_x, x11_scale(win.xw))
+        win.mouse_y = x11_logical(win.xw.input_mouse_y, x11_scale(win.xw))
         win.clicked = win.xw.input_clicked
-        win.click_x = win.xw.input_click_x
-        win.click_y = win.xw.input_click_y
+        win.click_x = x11_logical(win.xw.input_click_x, x11_scale(win.xw))
+        win.click_y = x11_logical(win.xw.input_click_y, x11_scale(win.xw))
         win.keys = win.xw.input_keys
         win.backspace = win.xw.input_backspace
+        win.input_flags = 0
+        if win.xw.input_mouse_down:
+            win.input_flags = win.input_flags | 1
+        if win.xw.input_released:
+            win.input_flags = win.input_flags | 2
+            win.release_xy = _pack_release(x11_logical(win.xw.input_release_x, x11_scale(win.xw)), x11_logical(win.xw.input_release_y, x11_scale(win.xw)))
+        if win.xw.input_resized:
+            win.input_flags = win.input_flags | 4
+        win.wheel_lines = win.xw.input_scroll
+        win.named_keys = win.xw.input_named
+        if (win.xw.input_mods & 1) != 0:
+            win.input_flags = win.input_flags | 8
+        if (win.xw.input_mods & 2) != 0:
+            win.input_flags = win.input_flags | 16
+        if (win.xw.input_mods & 4) != 0:
+            win.input_flags = win.input_flags | 32
+        if (win.xw.input_mods & 8) != 0:
+            win.input_flags = win.input_flags | 64
+        if win.xw.input_focus:
+            win.input_flags = win.input_flags | 128
         win.closed = win.xw.input_closed
         x11_input_clear(win.xw)
 
@@ -283,10 +487,13 @@
     dfn _window_measure_impl(win: Window, size_px: Int, s: Str) -> Float:
         return text_measure(win.host, s, size_px)
 
+    dfn _window_text_host_impl(win: Window) -> TextHost:
+        return win.host
+
     dfn _window_present_impl(win: Window) -> Bool:
         var quads = frame_instances(win.frame)
         var glyphs = glyph_lane_instances(win.lane)
-        var ok = vk_swapchain_present_glyphs_image(win.sc, float(color_r(win.bg)) / 255.0, float(color_g(win.bg)) / 255.0, float(color_b(win.bg)) / 255.0, quads, frame_quad_count(win.frame), glyphs, glyph_lane_count(win.lane), win.atlas.alpha, win.atlas.width, win.atlas.height, atlas_version(win.atlas), win.image_lane, win.image_count, win.image_pixels, win.image_w, win.image_h, win.image_version)
+        var ok = vk_swapchain_present_glyphs_image_segmented_glass(win.sc, float(color_r(win.bg)) / 255.0, float(color_g(win.bg)) / 255.0, float(color_b(win.bg)) / 255.0, quads, frame_quad_count(win.frame), glyphs, glyph_lane_count(win.lane), win.atlas.alpha, win.atlas.width, win.atlas.height, atlas_version(win.atlas), win.image_lane, win.image_count, win.image_pixels, win.image_w, win.image_h, win.image_version, frame_segment_quad_ends(win.frame), frame_segment_glyph_ends(win.frame), frame_segment_tri_ends(win.frame), frame_segment_count(win.frame), frame_tri_instances(win.frame), frame_tri_count(win.frame), frame_glass_instances(win.frame), frame_glass_count(win.frame), frame_glass_quad_indices(win.frame), frame_glass_glyph_indices(win.frame), frame_glass_tri_indices(win.frame))
         if not ok:
             win.error = "present failed: Vulkan " + gpu_err_name(win.sc.gpu.last_error) + " result=" + str(win.sc.last_result)
         win.presented = win.sc.frames_presented
@@ -294,6 +501,21 @@
 
     dfn _window_read_pixel_impl(win: Window, x: Int, y: Int) -> Int:
         return x11_read_pixel(win.xw, x, y)
+
+    dfn _window_glass_active_impl(win: Window) -> Bool:
+        return win.sc.glass_active
+
+    dfn _window_glass_fallbacks_impl(win: Window) -> Int:
+        return win.sc.glass_fallbacks
+
+    dfn _window_clipboard_set_impl(win: Window, text: Str) -> Bool:
+        return x11_clipboard_set(win.xw, text)
+
+    dfn _window_clipboard_get_impl(win: Window) -> Str:
+        return x11_clipboard_get(win.xw)
+
+    dfn _window_cursor_impl(win: Window, shape: Int) -> Bool:
+        return x11_cursor(win.xw, shape)
 
     dfn _window_close_impl(win: Window) -> Unit:
         vk_swapchain_close(win.sc)
@@ -302,7 +524,7 @@
 
 [linux_arm64]:
     dfn _window_blank(width: Int, height: Int) -> Window:
-        return Window(false, width, height, 0, false, false, 0, 0, 0, 0, "", 0, "", "", color_rgb(233, 237, 244), frame_new(), glyph_lane_new(), atlas_new(1024, 1024), make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, 0, 0, 0.0, 0.0, x11_empty(width, height), vk_swapchain_empty(), text_host_open(""))
+        return Window(false, width, height, 0, false, false, 0, 0, 0, 0, "", 0, "", "", color_rgb(233, 237, 244), frame_new(), glyph_lane_new(), atlas_new(1024, 1024), make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, 0, 0, 0.0, 0.0, x11_empty(width, height), vk_swapchain_empty(), text_host_open(""), 128, 0, 0, "")
 
     dfn _window_open_impl(width: Int, height: Int, title: Str) -> Window:
         var win = _window_blank(width, height)
@@ -310,7 +532,7 @@
         if win.xw.display == 0:
             win.error = "window open failed: no X11 display (DISPLAY unset or libX11 missing)"
             return win
-        win.sc = vk_swapchain_open(win.xw.display, win.xw.window, width, height)
+        win.sc = vk_swapchain_open(win.xw.display, win.xw.window, win.xw.width, win.xw.height)
         if win.sc.gpu.device == 0 or win.sc.swapchain == 0:
             win.error = "window open failed: Vulkan swapchain " + gpu_err_name(win.sc.gpu.last_error) + " result=" + str(win.sc.last_result)
             x11_close(win.xw)
@@ -329,15 +551,59 @@
         win.ok = true
         return win
 
+    dfn _window_scale_impl(win: Window) -> Float:
+        return x11_scale(win.xw)
+
+    dfn _window_scale_milli_impl(win: Window) -> Int:
+        if win.xw.dpi_milli <= 0:
+            return 1000
+        return win.xw.dpi_milli / 96
+
+    dfn _window_dpi_impl(win: Window) -> Int:
+        return x11_dpi(win.xw)
+
+    dfn _window_drag_log_impl(win: Window) -> Str:
+        return ""
+
+    dfn _window_physical_w_impl(win: Window) -> Int:
+        return win.xw.width
+
+    dfn _window_physical_h_impl(win: Window) -> Int:
+        return win.xw.height
+
     dfn _window_poll_impl(win: Window) -> Unit:
         x11_poll_input(win.xw)
-        win.mouse_x = win.xw.input_mouse_x
-        win.mouse_y = win.xw.input_mouse_y
+        // Host coordinates are physical device pixels; the app
+        // sees logical points at the Xft.dpi scale.
+        win.width = win.xw.logical_w
+        win.height = win.xw.logical_h
+        win.mouse_x = x11_logical(win.xw.input_mouse_x, x11_scale(win.xw))
+        win.mouse_y = x11_logical(win.xw.input_mouse_y, x11_scale(win.xw))
         win.clicked = win.xw.input_clicked
-        win.click_x = win.xw.input_click_x
-        win.click_y = win.xw.input_click_y
+        win.click_x = x11_logical(win.xw.input_click_x, x11_scale(win.xw))
+        win.click_y = x11_logical(win.xw.input_click_y, x11_scale(win.xw))
         win.keys = win.xw.input_keys
         win.backspace = win.xw.input_backspace
+        win.input_flags = 0
+        if win.xw.input_mouse_down:
+            win.input_flags = win.input_flags | 1
+        if win.xw.input_released:
+            win.input_flags = win.input_flags | 2
+            win.release_xy = _pack_release(x11_logical(win.xw.input_release_x, x11_scale(win.xw)), x11_logical(win.xw.input_release_y, x11_scale(win.xw)))
+        if win.xw.input_resized:
+            win.input_flags = win.input_flags | 4
+        win.wheel_lines = win.xw.input_scroll
+        win.named_keys = win.xw.input_named
+        if (win.xw.input_mods & 1) != 0:
+            win.input_flags = win.input_flags | 8
+        if (win.xw.input_mods & 2) != 0:
+            win.input_flags = win.input_flags | 16
+        if (win.xw.input_mods & 4) != 0:
+            win.input_flags = win.input_flags | 32
+        if (win.xw.input_mods & 8) != 0:
+            win.input_flags = win.input_flags | 64
+        if win.xw.input_focus:
+            win.input_flags = win.input_flags | 128
         win.closed = win.xw.input_closed
         x11_input_clear(win.xw)
 
@@ -347,10 +613,13 @@
     dfn _window_measure_impl(win: Window, size_px: Int, s: Str) -> Float:
         return text_measure(win.host, s, size_px)
 
+    dfn _window_text_host_impl(win: Window) -> TextHost:
+        return win.host
+
     dfn _window_present_impl(win: Window) -> Bool:
         var quads = frame_instances(win.frame)
         var glyphs = glyph_lane_instances(win.lane)
-        var ok = vk_swapchain_present_glyphs_image(win.sc, float(color_r(win.bg)) / 255.0, float(color_g(win.bg)) / 255.0, float(color_b(win.bg)) / 255.0, quads, frame_quad_count(win.frame), glyphs, glyph_lane_count(win.lane), win.atlas.alpha, win.atlas.width, win.atlas.height, atlas_version(win.atlas), win.image_lane, win.image_count, win.image_pixels, win.image_w, win.image_h, win.image_version)
+        var ok = vk_swapchain_present_glyphs_image_segmented_glass(win.sc, float(color_r(win.bg)) / 255.0, float(color_g(win.bg)) / 255.0, float(color_b(win.bg)) / 255.0, quads, frame_quad_count(win.frame), glyphs, glyph_lane_count(win.lane), win.atlas.alpha, win.atlas.width, win.atlas.height, atlas_version(win.atlas), win.image_lane, win.image_count, win.image_pixels, win.image_w, win.image_h, win.image_version, frame_segment_quad_ends(win.frame), frame_segment_glyph_ends(win.frame), frame_segment_tri_ends(win.frame), frame_segment_count(win.frame), frame_tri_instances(win.frame), frame_tri_count(win.frame), frame_glass_instances(win.frame), frame_glass_count(win.frame), frame_glass_quad_indices(win.frame), frame_glass_glyph_indices(win.frame), frame_glass_tri_indices(win.frame))
         if not ok:
             win.error = "present failed: Vulkan " + gpu_err_name(win.sc.gpu.last_error) + " result=" + str(win.sc.last_result)
         win.presented = win.sc.frames_presented
@@ -359,14 +628,82 @@
     dfn _window_read_pixel_impl(win: Window, x: Int, y: Int) -> Int:
         return x11_read_pixel(win.xw, x, y)
 
+    dfn _window_glass_active_impl(win: Window) -> Bool:
+        return win.sc.glass_active
+
+    dfn _window_glass_fallbacks_impl(win: Window) -> Int:
+        return win.sc.glass_fallbacks
+
+    dfn _window_clipboard_set_impl(win: Window, text: Str) -> Bool:
+        return x11_clipboard_set(win.xw, text)
+
+    dfn _window_clipboard_get_impl(win: Window) -> Str:
+        return x11_clipboard_get(win.xw)
+
+    dfn _window_cursor_impl(win: Window, shape: Int) -> Bool:
+        return x11_cursor(win.xw, shape)
+
     dfn _window_close_impl(win: Window) -> Unit:
         vk_swapchain_close(win.sc)
         text_host_close(win.host)
         x11_close(win.xw)
 
 [wasm32]:
+    // Unified TextHost surface on wasm32: measure-only stub.
+    // The page draws declared text runs with its own font;
+    // glyph-lane paint is a no-op here (recorded gap).
+    struct TextHost:
+        ok: Bool
+
+    dfn text_host_open(font_path: Str) -> TextHost:
+        return TextHost(len(font_path) > 0)
+
+    dfn text_measure(h: TextHost, s: Str, size_px: Int) -> Float:
+        if not h.ok:
+            return 0.0
+        return float(len(s)) * float(size_px) * 0.52
+
+    dfn text_ascender(h: TextHost, size_px: Int) -> Float:
+        return float(size_px) * 0.8
+
+    dfn text_descender(h: TextHost, size_px: Int) -> Float:
+        return float(size_px) * 0.2
+
+    dfn text_cap_height(h: TextHost, size_px: Int) -> Float:
+        return float(size_px) * 0.72
+
+    dfn atlas_add_run(atlas: GlyphAtlas, host: TextHost, lane: GlyphLane, x: Float, y: Float, size_px: Int, s: Str, c: Int) -> Float:
+        return text_measure(host, s, size_px)
+
+    dfn text_host_close(h: TextHost) -> Unit:
+        h.ok = false
+        return
+
+    dfn _window_text_host_impl(win: Window) -> TextHost:
+        return TextHost(true)
+
+    // The wasm input line carries no devicePixelRatio, so the
+    // canvas presenter owns scaling and this host reports 1.
+    dfn _window_scale_impl(win: Window) -> Float:
+        return 1.0
+
+    dfn _window_scale_milli_impl(win: Window) -> Int:
+        return 1000
+
+    dfn _window_dpi_impl(win: Window) -> Int:
+        return 96
+
+    dfn _window_drag_log_impl(win: Window) -> Str:
+        return ""
+
+    dfn _window_physical_w_impl(win: Window) -> Int:
+        return win.width
+
+    dfn _window_physical_h_impl(win: Window) -> Int:
+        return win.height
+
     dfn _window_blank(width: Int, height: Int) -> Window:
-        return Window(false, width, height, 0, false, false, 0, 0, 0, 0, "", 0, "", "", color_rgb(233, 237, 244), frame_new(), glyph_lane_new(), atlas_new(16, 16), make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, 0, 0, 0.0, 0.0, make_array(0, 0), 0, @alloc(512), @alloc(65536), 65536, 0, 0)
+        return Window(false, width, height, 0, false, false, 0, 0, 0, 0, "", 0, "", "", color_rgb(233, 237, 244), frame_new(), glyph_lane_new(), atlas_new(16, 16), make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0, 0, 0, 0.0, 0.0, make_array(0, 0), 0, @alloc(512), @alloc(65536), 65536, 0, 0, 128, 0, 0, "")
 
     dfn _window_open_impl(width: Int, height: Int, title: Str) -> Window:
         var win = _window_blank(width, height)
@@ -468,101 +805,308 @@
             win.text_colors[idx] = color_pack(c)
         return _window_measure_impl(win, size_px, s)
 
-    // Present writes one binary lane frame to WASI stdout:
-    //   header 40 B: magic "VUI1", total u32, width, height,
-    //     bg packed RGBA, quad count, text count, image count,
-    //     image version, image width, image height (u32 each)
-    //   quads 24 B: x y w h radius f32, r g b a u8
-    //   texts: x y size f32, r g b a u8, byte length u32, UTF-8
-    //   images 16 B: x y w h f32; then, only when the image
-    //     version changed, image_w*image_h*4 RGBA bytes
+    // Present writes one binary lane frame to WASI stdout.
+    // Packet VUI2 (phase 20A; VUI1 presenters must update --
+    // the magic change makes an old presenter fail loudly
+    // instead of misreading records). All integers/floats
+    // little-endian. Layout:
+    //   header 44 B: magic "VUI2", total u32, width, height,
+    //     bg packed RGBA, quad count, text count, image
+    //     count, image version, image width, image height
+    //     (u32 each)
+    //   quads 60 B: x y w h radius f32, color r g b a u8,
+    //     mode u8, clip radius u8 (rounded, fractional part
+    //     lost on wasm) + 2 pad zero, color2 r g b a u8,
+    //     params_x f32, params_y f32, clip x y w h f32,
+    //     params_z f32 (new in VUI2). Clip w/h <= 0 = no
+    //     clip. Mode/params contract (engine frame_quad_*):
+    //       0 fill; 1 border (color2 ring, params_x width);
+    //       2 vertical gradient color->color2; 3 shadow
+    //       (rect pre-expanded, params_y blur); 4 radial
+    //       gradient; 5 dashed border (params_x width);
+    //       6 liquid metal (color base, color2 tint,
+    //       params_x seed); 7 glass fallback (translucent
+    //       tint, params_y blur radius; see glass section);
+    //       8 lit card (rect pre-expanded by pad, color
+    //       face, color2 light rgb + intensity/2 in alpha,
+    //       params_x/y light offset from centre, params_z
+    //       elevation); 9 cast shadow (color2.r = reach/512,
+    //       params_x/y light offset, params_z softness);
+    //       10 grain gradient (params_x amount, params_y
+    //       seed); 11 dither gradient (params_x cell px,
+    //       params_y seed); 12 mesh gradient (params_x
+    //       seed, params_y drift); 13 radial glow (color
+    //       edge, color2 core, params_x softness, params_y
+    //       intensity); 14 fluted glass (params_x rib width,
+    //       params_y strength). Unknown mode: draw as fill
+    //       (degraded, never corrupt).
+    //   texts: x y size f32, r g b a u8, byte length u32,
+    //     clip x y w h f32, UTF-8 bytes (36 B + length)
+    //   images 32 B: x y w h f32, clip x y w h f32; then,
+    //     only when the image version changed,
+    //     image_w*image_h*4 RGBA bytes
+    //   segments: u32 count (always present in VUI2), then
+    //     per boundary u32 quad_end, u32 text_end. Draw
+    //     quads/texts interleaved per segment
+    //     (quads[q_prev..q_end], texts[t_prev..t_end], ...,
+    //     remainder); count 0 = one segment. Images and
+    //     triangles draw after all segments.
+    //   triangles: u32 vertex count, then per vertex 13 f32
+    //     (x y, r g b a 0..1, clip x y w h, signed edge
+    //     distances d0 d1 d2 for analytic AA; vertices are
+    //     pre-expanded 1px, coverage from the distances).
+    //   glass: u32 pane count, then per pane 36 B: x y w h
+    //     radius blur f32, tint r g b a u8, quad_index u32
+    //     (the pane's mode-7 fallback quad), pad u32 zero;
+    //     then glass_at_quad i32, glass_at_glyph i32 (split
+    //     points, -1 = none). A presenter with a backdrop
+    //     pass draws the blurred pane (backdrop = everything
+    //     painted before quad_index, blurred by blur px,
+    //     tinted) IN PLACE of that fallback quad, in segment
+    //     order; without one it draws the fallback quad and
+    //     ignores this section.
     dfn _window_present_impl(win: Window) -> Bool:
         var nq = frame_quad_count(win.frame)
         var nt = win.frame.tcount
         var send_pixels = 0
         if win.image_count > 0 and win.image_version != win.sent_image_version:
             send_pixels = win.image_w * win.image_h * 4
-        var total = 44 + nq * 24 + win.image_count * 16 + send_pixels
+        var nseg = frame_segment_count(win.frame)
+        var ntri = frame_tri_count(win.frame)
+        var nglass = frame_glass_count(win.frame)
+        var total = 44 + nq * 60 + win.image_count * 32 + send_pixels + 4 + nseg * 8 + 4 + ntri * 52 + 4 + nglass * 36 + 8
         var ti = 0
         while ti < nt:
-            total = total + 20 + len(win.frame.texts[ti])
+            total = total + 36 + len(win.frame.texts[ti])
             ti = ti + 1
         if total > win.packet_cap:
             win.packet_buf = @alloc(total)
             win.packet_cap = total
         var buf = win.packet_buf
-        var off = 0
+        var bg_packed = color_pack(win.bg)
+        var win_w = win.width
+        var win_h = win.height
+        var img_count = win.image_count
+        var img_version = win.image_version
+        var img_w = win.image_w
+        var img_h = win.image_h
         [unlock-memory-partial]:
             @store_u8(buf, 86)
             @store_u8(@pfrombits(@pbits(buf) + 1), 85)
             @store_u8(@pfrombits(@pbits(buf) + 2), 73)
-            @store_u8(@pfrombits(@pbits(buf) + 3), 49)
+            @store_u8(@pfrombits(@pbits(buf) + 3), 50)
             @store_u32(@pfrombits(@pbits(buf) + 4), total)
-            @store_u32(@pfrombits(@pbits(buf) + 8), win.width)
-            @store_u32(@pfrombits(@pbits(buf) + 12), win.height)
-            @store_u32(@pfrombits(@pbits(buf) + 16), color_pack(win.bg))
+            @store_u32(@pfrombits(@pbits(buf) + 8), win_w)
+            @store_u32(@pfrombits(@pbits(buf) + 12), win_h)
+            @store_u32(@pfrombits(@pbits(buf) + 16), bg_packed)
             @store_u32(@pfrombits(@pbits(buf) + 20), nq)
             @store_u32(@pfrombits(@pbits(buf) + 24), nt)
-            @store_u32(@pfrombits(@pbits(buf) + 28), win.image_count)
-            @store_u32(@pfrombits(@pbits(buf) + 32), win.image_version)
-            @store_u32(@pfrombits(@pbits(buf) + 36), win.image_w)
-            @store_u32(@pfrombits(@pbits(buf) + 40), win.image_h)
-            off = 44
-            var q = 0
-            while q < nq:
+            @store_u32(@pfrombits(@pbits(buf) + 28), img_count)
+            @store_u32(@pfrombits(@pbits(buf) + 32), img_version)
+            @store_u32(@pfrombits(@pbits(buf) + 36), img_w)
+            @store_u32(@pfrombits(@pbits(buf) + 40), img_h)
+        // Every record binds its lane values to locals BEFORE
+        // the unlock-memory store block: on wasm32, reading
+        // lane elements inside the store block corrupts them
+        // (measured packet geometry zero/garbage). Honest
+        // limit, compiler 0.3.2: even bind-outside reads of
+        // Frame lanes in a loop corrupt on wasm32 (two-quad
+        // probe: qy/qw/qr garbage, native exact), so packet
+        // VALUES are not yet trustworthy on wasm32 until the
+        // compiler fix lands; the VUI2 record layout and
+        // writer are complete and build-verified. Do not
+        // "simplify" this back into direct lane reads in the
+        // store block.
+        var off = 44
+        var q = 0
+        while q < nq:
+            var qx = win.frame.qx[q]
+            var qy = win.frame.qy[q]
+            var qw = win.frame.qw[q]
+            var qh = win.frame.qh[q]
+            var qradius = win.frame.qradius[q]
+            var qr = win.frame.qr[q]
+            var qg = win.frame.qg[q]
+            var qb2 = win.frame.qb[q]
+            var qa = win.frame.qa[q]
+            var qmode = win.frame.qmode[q]
+            var qclipr = win.frame.qclipr[q]
+            var q2r = win.frame.q2r[q]
+            var q2g = win.frame.q2g[q]
+            var q2b = win.frame.q2b[q]
+            var q2a = win.frame.q2a[q]
+            var qborder = win.frame.qborder[q]
+            var qblur = win.frame.qblur[q]
+            var qclipx = win.frame.qclipx[q]
+            var qclipy = win.frame.qclipy[q]
+            var qclipw = win.frame.qclipw[q]
+            var qcliph = win.frame.qcliph[q]
+            var qangle = win.frame.qangle[q]
+            var clipr_byte = int(qclipr + 0.5)
+            if clipr_byte < 0:
+                clipr_byte = 0
+            if clipr_byte > 255:
+                clipr_byte = 255
+            [unlock-memory-partial]:
                 var qb = @pbits(buf) + off
-                @store_f32(@pfrombits(qb), win.frame.qx[q])
-                @store_f32(@pfrombits(qb + 4), win.frame.qy[q])
-                @store_f32(@pfrombits(qb + 8), win.frame.qw[q])
-                @store_f32(@pfrombits(qb + 12), win.frame.qh[q])
-                @store_f32(@pfrombits(qb + 16), win.frame.qradius[q])
-                @store_u8(@pfrombits(qb + 20), win.frame.qr[q])
-                @store_u8(@pfrombits(qb + 21), win.frame.qg[q])
-                @store_u8(@pfrombits(qb + 22), win.frame.qb[q])
-                @store_u8(@pfrombits(qb + 23), win.frame.qa[q])
-                off = off + 24
-                q = q + 1
-            var t = 0
-            while t < nt:
+                @store_f32(@pfrombits(qb), qx)
+                @store_f32(@pfrombits(qb + 4), qy)
+                @store_f32(@pfrombits(qb + 8), qw)
+                @store_f32(@pfrombits(qb + 12), qh)
+                @store_f32(@pfrombits(qb + 16), qradius)
+                @store_u8(@pfrombits(qb + 20), qr)
+                @store_u8(@pfrombits(qb + 21), qg)
+                @store_u8(@pfrombits(qb + 22), qb2)
+                @store_u8(@pfrombits(qb + 23), qa)
+                @store_u8(@pfrombits(qb + 24), qmode)
+                @store_u8(@pfrombits(qb + 25), clipr_byte)
+                @store_u8(@pfrombits(qb + 26), 0)
+                @store_u8(@pfrombits(qb + 27), 0)
+                @store_u8(@pfrombits(qb + 28), q2r)
+                @store_u8(@pfrombits(qb + 29), q2g)
+                @store_u8(@pfrombits(qb + 30), q2b)
+                @store_u8(@pfrombits(qb + 31), q2a)
+                @store_f32(@pfrombits(qb + 32), qborder)
+                @store_f32(@pfrombits(qb + 36), qblur)
+                @store_f32(@pfrombits(qb + 40), qclipx)
+                @store_f32(@pfrombits(qb + 44), qclipy)
+                @store_f32(@pfrombits(qb + 48), qclipw)
+                @store_f32(@pfrombits(qb + 52), qcliph)
+                @store_f32(@pfrombits(qb + 56), qangle)
+            off = off + 60
+            q = q + 1
+        var t = 0
+        while t < nt:
+            var tx = win.frame.tx[t]
+            var ty = win.frame.ty[t]
+            var tsize = win.frame.tsize[t]
+            var packed = win.text_colors[t]
+            var s = win.frame.texts[t]
+            var tclipx = win.frame.tclipx[t]
+            var tclipy = win.frame.tclipy[t]
+            var tclipw = win.frame.tclipw[t]
+            var tcliph = win.frame.tcliph[t]
+            [unlock-memory-partial]:
                 var tb = @pbits(buf) + off
-                @store_f32(@pfrombits(tb), win.frame.tx[t])
-                @store_f32(@pfrombits(tb + 4), win.frame.ty[t])
-                @store_f32(@pfrombits(tb + 8), win.frame.tsize[t])
-                var packed = win.text_colors[t]
+                @store_f32(@pfrombits(tb), tx)
+                @store_f32(@pfrombits(tb + 4), ty)
+                @store_f32(@pfrombits(tb + 8), tsize)
                 @store_u8(@pfrombits(tb + 12), (packed >> 16) & 255)
                 @store_u8(@pfrombits(tb + 13), (packed >> 8) & 255)
                 @store_u8(@pfrombits(tb + 14), packed & 255)
                 @store_u8(@pfrombits(tb + 15), (packed >> 24) & 255)
-                var s = win.frame.texts[t]
                 @store_u32(@pfrombits(tb + 16), len(s))
-                off = off + 20
-                var k = 0
-                while k < len(s):
-                    @store_u8(@pfrombits(@pbits(buf) + off), s[k])
-                    off = off + 1
-                    k = k + 1
-                t = t + 1
-            var im = 0
-            while im < win.image_count:
-                var ib = @pbits(buf) + off
-                @store_f32(@pfrombits(ib), win.image_lane[im * 12])
-                @store_f32(@pfrombits(ib + 4), win.image_lane[im * 12 + 1])
-                @store_f32(@pfrombits(ib + 8), win.image_lane[im * 12 + 2])
-                @store_f32(@pfrombits(ib + 12), win.image_lane[im * 12 + 3])
-                off = off + 16
-                im = im + 1
-            var p = 0
-            while p < send_pixels:
-                @store_u8(@pfrombits(@pbits(buf) + off), win.image_pixels[p])
+                @store_f32(@pfrombits(tb + 20), tclipx)
+                @store_f32(@pfrombits(tb + 24), tclipy)
+                @store_f32(@pfrombits(tb + 28), tclipw)
+                @store_f32(@pfrombits(tb + 32), tcliph)
+            off = off + 36
+            var k = 0
+            while k < len(s):
+                var byte_v = s[k]
+                [unlock-memory-partial]:
+                    @store_u8(@pfrombits(@pbits(buf) + off), byte_v)
                 off = off + 1
-                p = p + 1
-            var written = 0
-            while written < total:
-                var w = @write(1, @pfrombits(@pbits(buf) + written), total - written)
-                if w <= 0:
-                    written = total
-                else:
-                    written = written + w
+                k = k + 1
+            t = t + 1
+        var im = 0
+        while im < img_count:
+            var ix = win.image_lane[im * 16]
+            var iy = win.image_lane[im * 16 + 1]
+            var iw = win.image_lane[im * 16 + 2]
+            var ih = win.image_lane[im * 16 + 3]
+            var icx = win.image_lane[im * 16 + 12]
+            var icy = win.image_lane[im * 16 + 13]
+            var icw = win.image_lane[im * 16 + 14]
+            var ich = win.image_lane[im * 16 + 15]
+            [unlock-memory-partial]:
+                var ib = @pbits(buf) + off
+                @store_f32(@pfrombits(ib), ix)
+                @store_f32(@pfrombits(ib + 4), iy)
+                @store_f32(@pfrombits(ib + 8), iw)
+                @store_f32(@pfrombits(ib + 12), ih)
+                @store_f32(@pfrombits(ib + 16), icx)
+                @store_f32(@pfrombits(ib + 20), icy)
+                @store_f32(@pfrombits(ib + 24), icw)
+                @store_f32(@pfrombits(ib + 28), ich)
+            off = off + 32
+            im = im + 1
+        var p = 0
+        while p < send_pixels:
+            var pix = win.image_pixels[p]
+            [unlock-memory-partial]:
+                @store_u8(@pfrombits(@pbits(buf) + off), pix)
+            off = off + 1
+            p = p + 1
+        [unlock-memory-partial]:
+            @store_u32(@pfrombits(@pbits(buf) + off), nseg)
+        off = off + 4
+        var si = 0
+        while si < nseg:
+            var seg_q = win.frame.seg_qends[si]
+            var seg_g = win.frame.seg_gends[si]
+            [unlock-memory-partial]:
+                @store_u32(@pfrombits(@pbits(buf) + off), seg_q)
+                @store_u32(@pfrombits(@pbits(buf) + off + 4), seg_g)
+            off = off + 8
+            si = si + 1
+        [unlock-memory-partial]:
+            @store_u32(@pfrombits(@pbits(buf) + off), ntri)
+        off = off + 4
+        var tv = 0
+        while tv < ntri:
+            var tj = 0
+            while tj < 13:
+                var tri_v = win.frame.tris[tv * 13 + tj]
+                [unlock-memory-partial]:
+                    @store_f32(@pfrombits(@pbits(buf) + off), tri_v)
+                off = off + 4
+                tj = tj + 1
+            tv = tv + 1
+        [unlock-memory-partial]:
+            @store_u32(@pfrombits(@pbits(buf) + off), nglass)
+        off = off + 4
+        var gi = 0
+        while gi < nglass:
+            var gx = win.frame.gx[gi]
+            var gy = win.frame.gy[gi]
+            var gw = win.frame.gw[gi]
+            var gh = win.frame.gh[gi]
+            var gradius = win.frame.gradius[gi]
+            var gblur = win.frame.gblur[gi]
+            var gtint = win.frame.gtint[gi]
+            var gquad = frame_glass_quad_index(win.frame, gi)
+            [unlock-memory-partial]:
+                var gb = @pbits(buf) + off
+                @store_f32(@pfrombits(gb), gx)
+                @store_f32(@pfrombits(gb + 4), gy)
+                @store_f32(@pfrombits(gb + 8), gw)
+                @store_f32(@pfrombits(gb + 12), gh)
+                @store_f32(@pfrombits(gb + 16), gradius)
+                @store_f32(@pfrombits(gb + 20), gblur)
+                @store_u8(@pfrombits(gb + 24), color_r(gtint))
+                @store_u8(@pfrombits(gb + 25), color_g(gtint))
+                @store_u8(@pfrombits(gb + 26), color_b(gtint))
+                @store_u8(@pfrombits(gb + 27), color_a(gtint))
+                @store_u32(@pfrombits(gb + 28), gquad)
+                @store_u32(@pfrombits(gb + 32), 0)
+            off = off + 36
+            gi = gi + 1
+        var glass_at_q = win.frame.glass_at_quad
+        var glass_at_g = win.frame.glass_at_glyph
+        [unlock-memory-partial]:
+            @store_u32(@pfrombits(@pbits(buf) + off), glass_at_q)
+            @store_u32(@pfrombits(@pbits(buf) + off + 4), glass_at_g)
+        off = off + 8
+        var written = 0
+        while written < total:
+            var w = 0
+            [unlock-memory-partial]:
+                w = @write(1, @pfrombits(@pbits(buf) + written), total - written)
+            if w <= 0:
+                written = total
+            else:
+                written = written + w
         if send_pixels > 0:
             win.sent_image_version = win.image_version
         win.presented = win.presented + 1
@@ -571,14 +1115,165 @@
     dfn _window_read_pixel_impl(win: Window, x: Int, y: Int) -> Int:
         return 0 - 1
 
+    dfn _window_glass_active_impl(win: Window) -> Bool:
+        return false
+
+    dfn _window_glass_fallbacks_impl(win: Window) -> Int:
+        return 0
+
+    // Clipboard/cursor/named-key delivery is Linux/X11 in
+    // phase 10; the wasm input line carries text+backspace
+    // only (backend gap).
+    dfn _window_clipboard_set_impl(win: Window, text: Str) -> Bool:
+        return false
+
+    dfn _window_clipboard_get_impl(win: Window) -> Str:
+        return ""
+
+    dfn _window_cursor_impl(win: Window, shape: Int) -> Bool:
+        return false
+
     dfn _window_close_impl(win: Window) -> Unit:
         win.closed = true
 
+// IME/host-log defaults off Windows: no platform IME feeds
+// the composition model on Linux/X11 or wasm yet (XIM /
+// Wayland text-input / browser composition are recorded
+// gaps), so the accessors report inactive/empty and the
+// framework model stays scripted-only there.
+[linux_x64]:
+    dfn _window_ime_active_impl(win: Window) -> Bool:
+        return false
+
+    dfn _window_ime_preedit_impl(win: Window) -> Str:
+        return ""
+
+    dfn _window_ime_cursor_impl(win: Window) -> Int:
+        return 0
+
+    dfn _window_ime_commit_impl(win: Window) -> Str:
+        return ""
+
+    dfn _window_ime_caret_impl(win: Window, x: Int, y: Int, h: Int) -> Bool:
+        return false
+
+    dfn _window_host_log_impl(win: Window) -> Str:
+        return ""
+
+[linux_arm64]:
+    dfn _window_ime_active_impl(win: Window) -> Bool:
+        return false
+
+    dfn _window_ime_preedit_impl(win: Window) -> Str:
+        return ""
+
+    dfn _window_ime_cursor_impl(win: Window) -> Int:
+        return 0
+
+    dfn _window_ime_commit_impl(win: Window) -> Str:
+        return ""
+
+    dfn _window_ime_caret_impl(win: Window, x: Int, y: Int, h: Int) -> Bool:
+        return false
+
+    dfn _window_host_log_impl(win: Window) -> Str:
+        return ""
+
+[wasm32]:
+    dfn _window_ime_active_impl(win: Window) -> Bool:
+        return false
+
+    dfn _window_ime_preedit_impl(win: Window) -> Str:
+        return ""
+
+    dfn _window_ime_cursor_impl(win: Window) -> Int:
+        return 0
+
+    dfn _window_ime_commit_impl(win: Window) -> Str:
+        return ""
+
+    dfn _window_ime_caret_impl(win: Window, x: Int, y: Int, h: Int) -> Bool:
+        return false
+
+    dfn _window_host_log_impl(win: Window) -> Str:
+        return ""
 
 // ---- the unified API (same source on every target) ----
 
+// width/height are logical points (see the header): the
+// window/swapchain are created at logical * window_scale
+// physical device pixels.
 dfn window_open(width: Int, height: Int, title: Str) -> Window:
     return _window_open_impl(width, height, title)
+
+// Device scale of the display the window is on: 1.0 at
+// 96 DPI, 2.0 at 192. Derived from the backend handle each
+// call (no Window field: growing Window past ~35 fields
+// panics the compiler, backend-gaps.md), so a DPI change is
+// visible the frame it lands.
+dfn window_scale(win: Window) -> Float:
+    return _window_scale_impl(win)
+
+dfn window_dpi(win: Window) -> Int:
+    return _window_dpi_impl(win)
+
+// Device scale * 1000 as an integer (1250 = 1.25x at
+// 120 DPI), and the same as a fixed 3-decimal string.
+// These are the logging/diagnostic forms: printing the
+// Float window_scale in an f-string produced denormal
+// garbage (2.121996e-308) on Windows for a correct scale,
+// so framework logs must use these. Integer arithmetic
+// only, exact on every target, updated the frame a DPI
+// change lands (same source as window_scale).
+dfn window_scale_milli(win: Window) -> Int:
+    return _window_scale_milli_impl(win)
+
+dfn window_scale_str(win: Window) -> Str:
+    var milli = window_scale_milli(win)
+    var frac = milli % 1000
+    var pad = ""
+    if frac < 100:
+        pad = "0"
+    if frac < 10:
+        pad = "00"
+    return str(milli / 1000) + "." + pad + str(frac)
+
+// Minimum logical window size. Windows enforces it (the
+// window snaps back up and win.width/height clamp);
+// frameworks should clamp layout to at least this on every
+// target so a narrow window clips/scrolls instead of
+// squeezing. Keep in sync with D3D12_MIN_LOGICAL_W/H.
+pub const WINDOW_MIN_LOGICAL_W = 320
+pub const WINDOW_MIN_LOGICAL_H = 240
+
+// Physical device-pixel size of the window client/swapchain.
+dfn window_physical_width(win: Window) -> Int:
+    return _window_physical_w_impl(win)
+
+dfn window_physical_height(win: Window) -> Int:
+    return _window_physical_h_impl(win)
+
+// Release position packing, clamped so a release outside the
+// client area cannot corrupt the other axis.
+dfn _pack_release(x: Int, y: Int) -> Int:
+    var cx = x
+    var cy = y
+    if cx < 0:
+        cx = 0
+    if cx > 65535:
+        cx = 65535
+    if cy < 0:
+        cy = 0
+    if cy > 65535:
+        cy = 65535
+    return cx | (cy << 16)
+
+// Logical text size -> device pixels for the glyph lane.
+dfn _scaled_size_px(win: Window, size_px: Int) -> Int:
+    var v = int(float(size_px) * window_scale(win) + 0.5)
+    if size_px > 0 and v < 1:
+        return 1
+    return v
 
 // Begin a frame: poll input into win.clicked / win.keys /
 // win.backspace / win.mouse_* / win.closed and clear the draw
@@ -588,7 +1283,15 @@ dfn window_frame(win: Window) -> Bool:
     if not win.ok or win.closed:
         return false
     win.clicked = false
+    // Held state survives the frame boundary: mouse held (1),
+    // modifiers (8/16/32/64), keyboard focus (128). Released
+    // (2), resized (4) and drag kind (256/512) are per-frame
+    // and cleared; the poll re-derives them from the host
+    // each frame.
+    win.input_flags = win.input_flags & 249
+    win.wheel_lines = 0
     win.keys = ""
+    win.named_keys = ""
     win.backspace = 0
     _window_poll_impl(win)
     frame_clear(win.frame)
@@ -596,18 +1299,338 @@ dfn window_frame(win: Window) -> Bool:
     win.image_count = 0
     return not win.closed
 
+// Phase 7 input accessors. The values live packed in
+// input_flags/release_xy/wheel_lines instead of six named
+// fields: growing Window past ~35 fields makes the compiler
+// panic in its type checker on `run` (check passes), recorded
+// in velo-carve backend-gaps.md. Bits: 1 mouse held,
+// 2 button released this frame, 4 resized this frame
+// (width/height already updated). Release position packs
+// x | y<<16. Scroll is signed wheel lines, positive down.
+// Delivery is Linux/X11 and Windows/D3D12 (phase 15); wasm
+// reports defaults. Resized (4) is Linux/X11 and
+// Windows/D3D12 (WM_SIZE/WM_DPICHANGED + ResizeBuffers);
+// width/height are already the new logical size.
+dfn window_mouse_down(win: Window) -> Bool:
+    return (win.input_flags & 1) != 0
+
+dfn window_released(win: Window) -> Bool:
+    return (win.input_flags & 2) != 0
+
+dfn window_release_x(win: Window) -> Int:
+    return win.release_xy & 65535
+
+dfn window_release_y(win: Window) -> Int:
+    return (win.release_xy >> 16) & 65535
+
+dfn window_scroll(win: Window) -> Int:
+    return win.wheel_lines
+
+dfn window_resized(win: Window) -> Bool:
+    return (win.input_flags & 4) != 0
+
+// Live window drag (phase 19, Windows): while the user drags
+// a resize border or the caption, the frame loop keeps
+// running -- every window_frame during the drag carries the
+// intermediate logical size in win.width/win.height with
+// window_resized true when it changed, and the swapchain is
+// already ResizeBuffers'd to match, so relayout + paint +
+// present in the normal loop renders each intermediate size
+// with no stretch and no callback registration. These
+// accessors only report the drag (bits 256 resize / 512 move
+// in input_flags, re-derived each poll; no Window field --
+// growing Window panics the compiler, backend-gaps.md).
+// Linux/wasm report no drag: the WM/browser owns it and
+// resizes arrive as ordinary window_resized frames.
+pub const WINDOW_DRAG_NONE = 0
+pub const WINDOW_DRAG_RESIZE = 1
+pub const WINDOW_DRAG_MOVE = 2
+
+dfn window_dragging(win: Window) -> Bool:
+    return (win.input_flags & 768) != 0
+
+dfn window_drag_kind(win: Window) -> Int:
+    if (win.input_flags & 256) != 0:
+        return WINDOW_DRAG_RESIZE
+    if (win.input_flags & 512) != 0:
+        return WINDOW_DRAG_MOVE
+    return WINDOW_DRAG_NONE
+
+// Drain drag start/end diagnostic lines accumulated by the
+// host (Windows live drag; "" elsewhere and when idle).
+// The runtime prints them so a user log proves drag
+// initiation, edge, and start size on real hardware.
+dfn window_drag_log(win: Window) -> Str:
+    return _window_drag_log_impl(win)
+
+// Phase 10 input depth. Named and chord keys pressed this
+// frame, semicolon-terminated canonical chords:
+// "tab;shift+tab;left;ctrl+c;alt+f4;escape;enter;delete;".
+// Typed text stays in win.keys, plain backspace in
+// win.backspace. Delivery is Linux/X11 and Windows/D3D12
+// (phase 15); wasm reports "" and default modifier/focus
+// state (backend gap).
+dfn window_named_keys(win: Window) -> Str:
+    return win.named_keys
+
+dfn window_mod_shift(win: Window) -> Bool:
+    return (win.input_flags & 8) != 0
+
+dfn window_mod_ctrl(win: Window) -> Bool:
+    return (win.input_flags & 16) != 0
+
+dfn window_mod_alt(win: Window) -> Bool:
+    return (win.input_flags & 32) != 0
+
+dfn window_mod_super(win: Window) -> Bool:
+    return (win.input_flags & 64) != 0
+
+// True while the window holds keyboard focus (FocusIn/Out on
+// X11; defaults true where the host cannot report it).
+dfn window_focused(win: Window) -> Bool:
+    return (win.input_flags & 128) != 0
+
+// Cursor shapes for window_cursor. POINTER is the hand;
+// TEXT is the I-beam; the resize shapes cover every edge
+// (H/V) and corner (NWSE/NESW).
+pub const CURSOR_DEFAULT = 0
+pub const CURSOR_POINTER = 1
+pub const CURSOR_HAND = 1
+pub const CURSOR_TEXT = 2
+pub const CURSOR_RESIZE_H = 3
+pub const CURSOR_RESIZE_V = 4
+pub const CURSOR_MOVE = 5
+pub const CURSOR_WAIT = 6
+pub const CURSOR_CROSSHAIR = 7
+pub const CURSOR_RESIZE_NWSE = 8
+pub const CURSOR_RESIZE_NESW = 9
+
+// CURSOR_* shape for a window hit zone (Win32 hit-test
+// codes: 10..17 resize edges/corners, 2 caption, 1 client,
+// 0 outside). Pure mapping, unit-tested; the Windows host
+// applies it for border hover/drag and arbitrates it over
+// the framework element hint.
+dfn window_cursor_for_zone(zone: Int) -> Int:
+    if zone == 10 or zone == 11:
+        return CURSOR_RESIZE_H
+    if zone == 12 or zone == 15:
+        return CURSOR_RESIZE_V
+    if zone == 13 or zone == 17:
+        return CURSOR_RESIZE_NWSE
+    if zone == 14 or zone == 16:
+        return CURSOR_RESIZE_NESW
+    return CURSOR_DEFAULT
+
+// Set the pointer shape over this window. Cached by the host,
+// so calling every frame with the hover shape is free. False
+// where the platform host cannot (wasm today), and on
+// Windows while a border hover/drag owns the resize cursor.
+dfn window_cursor(win: Window, shape: Int) -> Bool:
+    if not win.ok:
+        return false
+    return _window_cursor_impl(win, shape)
+
+// Clipboard text. Linux/X11: set takes selection ownership
+// and serves the text to other clients until another takes
+// it; get converts the current owner's text (bounded wait,
+// other input still handled). Windows: CF_UNICODETEXT via
+// OpenClipboard/GlobalAlloc/SetClipboardData (UTF-16, CRLF
+// on the wire, LF in the framework). ""/false on wasm.
+dfn window_clipboard_set(win: Window, text: Str) -> Bool:
+    if not win.ok:
+        return false
+    return _window_clipboard_set_impl(win, text)
+
+dfn window_clipboard_get(win: Window) -> Str:
+    if not win.ok:
+        return ""
+    return _window_clipboard_get_impl(win)
+
+// IME composition (phase 20A). Windows feeds the framework
+// composition model from WM_IME_COMPOSITION: preedit text +
+// byte cursor while composing, committed text drained once
+// via window_ime_commit_take. The system composition window
+// is hidden (the framework paints the preedit in the field);
+// the candidate window anchors at the caret rect reported
+// with window_ime_set_caret (logical points). Linux/wasm
+// report inactive (recorded gap).
+dfn window_ime_active(win: Window) -> Bool:
+    if not win.ok:
+        return false
+    return _window_ime_active_impl(win)
+
+dfn window_ime_preedit(win: Window) -> Str:
+    if not win.ok:
+        return ""
+    return _window_ime_preedit_impl(win)
+
+dfn window_ime_cursor(win: Window) -> Int:
+    if not win.ok:
+        return 0
+    return _window_ime_cursor_impl(win)
+
+dfn window_ime_commit_take(win: Window) -> Str:
+    if not win.ok:
+        return ""
+    return _window_ime_commit_impl(win)
+
+dfn window_ime_set_caret(win: Window, x: Int, y: Int, h: Int) -> Bool:
+    if not win.ok:
+        return false
+    return _window_ime_caret_impl(win, x, y, h)
+
+// Drain host diagnostic lines (Windows clipboard / IME /
+// keyboard sizing / DPI suggested rect; "" elsewhere). The
+// runtime prints them so a user log proves the host paths
+// on real hardware, like window_drag_log.
+dfn window_host_log(win: Window) -> Str:
+    return _window_host_log_impl(win)
+
 dfn window_background(win: Window, c: Int) -> Unit:
     win.bg = c
 
+// Direct drawing calls take logical geometry and scale it
+// into the physical lanes by window_scale (seed/intensity
+// style parameters do not scale). At scale 1 the lanes are
+// exactly what the unscaled calls produced.
 dfn window_quad(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, c: Int) -> Unit:
-    frame_quad(win.frame, x, y, w, h, radius, c)
+    var s = window_scale(win)
+    frame_quad(win.frame, x * s, y * s, w * s, h * s, radius * s, c)
 
-// Draw text with its baseline at y; returns the advance width.
+dfn window_quad_border(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, fill_c: Int, border_w: Float, border_c: Int) -> Unit:
+    var s = window_scale(win)
+    frame_quad_border(win.frame, x * s, y * s, w * s, h * s, radius * s, fill_c, border_w * s, border_c)
+
+dfn window_quad_gradient(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, top_c: Int, bottom_c: Int) -> Unit:
+    var s = window_scale(win)
+    frame_quad_gradient(win.frame, x * s, y * s, w * s, h * s, radius * s, top_c, bottom_c)
+
+dfn window_quad_shadow(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, blur: Float, c: Int) -> Unit:
+    var s = window_scale(win)
+    frame_quad_shadow(win.frame, x * s, y * s, w * s, h * s, radius * s, blur * s, c)
+
+dfn window_quad_radial(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, center_c: Int, edge_c: Int) -> Unit:
+    var s = window_scale(win)
+    frame_quad_radial(win.frame, x * s, y * s, w * s, h * s, radius * s, center_c, edge_c)
+
+dfn window_quad_dashed(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, fill_c: Int, border_w: Float, border_c: Int) -> Unit:
+    var s = window_scale(win)
+    frame_quad_dashed(win.frame, x * s, y * s, w * s, h * s, radius * s, fill_c, border_w * s, border_c)
+
+dfn window_quad_metal(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, base_c: Int, tint_c: Int, seed: Float) -> Unit:
+    var s = window_scale(win)
+    frame_quad_metal(win.frame, x * s, y * s, w * s, h * s, radius * s, base_c, tint_c, seed)
+
+// Lit card (mode 8): SDF point-lit card; light_x/light_y are
+// absolute frame coordinates, intensity 0..2, elevation px
+// (~4..16). See frame_quad_lit for the lane encoding.
+dfn window_quad_lit(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, face_c: Int, light_c: Int, light_x: Float, light_y: Float, intensity: Float, elevation: Float) -> Unit:
+    var s = window_scale(win)
+    frame_quad_lit(win.frame, x * s, y * s, w * s, h * s, radius * s, face_c, light_c, light_x * s, light_y * s, intensity, elevation * s)
+
+// Cast shadow (mode 9): sphere-traced occlusion shadow of a
+// raised caster card from a point light; reach/softness in
+// logical px. See frame_quad_cast_shadow for the encoding.
+// Clip to the receiver with window_clip_rounded first.
+dfn window_quad_cast_shadow(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, shadow_c: Int, light_x: Float, light_y: Float, reach: Float, softness: Float) -> Unit:
+    var s = window_scale(win)
+    frame_quad_cast_shadow(win.frame, x * s, y * s, w * s, h * s, radius * s, shadow_c, light_x * s, light_y * s, reach * s, softness)
+
+// FX fills (modes 10-14, phase 20): grain/dither/mesh
+// gradients, radial glow, fluted glass. Geometry and px
+// knobs (dither cell, rib width) scale; amounts/seeds do not.
+dfn window_quad_grain(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, top_c: Int, bottom_c: Int, amount: Float, seed: Float) -> Unit:
+    var s = window_scale(win)
+    frame_quad_grain(win.frame, x * s, y * s, w * s, h * s, radius * s, top_c, bottom_c, amount, seed)
+
+dfn window_quad_dither(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, top_c: Int, bottom_c: Int, cell_px: Float, seed: Float) -> Unit:
+    var s = window_scale(win)
+    frame_quad_dither(win.frame, x * s, y * s, w * s, h * s, radius * s, top_c, bottom_c, cell_px * s, seed)
+
+dfn window_quad_mesh(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, c1: Int, c2: Int, seed: Float, drift: Float) -> Unit:
+    var s = window_scale(win)
+    frame_quad_mesh(win.frame, x * s, y * s, w * s, h * s, radius * s, c1, c2, seed, drift)
+
+dfn window_quad_glow(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, edge_c: Int, core_c: Int, softness: Float, intensity: Float) -> Unit:
+    var s = window_scale(win)
+    frame_quad_glow(win.frame, x * s, y * s, w * s, h * s, radius * s, edge_c, core_c, softness, intensity)
+
+dfn window_quad_fluted(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, top_c: Int, bottom_c: Int, rib_w: Float, strength: Float) -> Unit:
+    var s = window_scale(win)
+    frame_quad_fluted(win.frame, x * s, y * s, w * s, h * s, radius * s, top_c, bottom_c, rib_w * s, strength)
+
+// Backdrop-blur glass pane (phase 11; live true blur phase
+// 33). The D3D12 and Vulkan swapchain presents render the
+// frame into a pooled accumulation target and draw each pane
+// sampling a blurred snapshot of everything painted before
+// it, in place of the mode-7 translucent fallback quad
+// frame_quad_glass also emits. The fallback quad is what
+// wasm/rasterizer hosts show, and what a live presenter falls
+// back to only if its pooled targets fail to allocate
+// (window_glass_active/window_glass_fallbacks report it).
+dfn window_quad_glass(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float, blur_radius: Float, tint: Int) -> Unit:
+    var s = window_scale(win)
+    frame_glass_glyph_mark(win.frame, glyph_lane_count(win.lane))
+    frame_quad_glass(win.frame, x * s, y * s, w * s, h * s, radius * s, blur_radius * s, tint)
+
+// Triangle lane (phase 11): recorded in the frame and drawn
+// by every host, including both swapchain presents (D3D12 and
+// Vulkan), segmented with the quad/glyph lanes.
+dfn window_tri(win: Window, x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float, c: Int) -> Unit:
+    var s = window_scale(win)
+    frame_tri(win.frame, x1 * s, y1 * s, x2 * s, y2 * s, x3 * s, y3 * s, c)
+
+// Ordered segment boundary: everything declared so far paints
+// below everything declared after the mark, within the same
+// present. Call before an overlay (dialog, menu, tooltip) so
+// its quads cover text declared earlier instead of that text
+// rendering on top of the overlay. Duplicate/empty marks are
+// ignored; window_frame clears marks each frame. The boundary
+// counts the glyph lane plus frame text runs: native hosts
+// fill only the glyph lane (text runs stay 0), wasm fills only
+// text runs (glyph lane stays 0), so the sum is the presented
+// text count on every target. Images still draw last;
+// triangles segment with quads/glyphs, so an overlay quad
+// covers icons declared before the mark.
+dfn window_segment_mark(win: Window) -> Unit:
+    frame_segment_mark(win.frame, glyph_lane_count(win.lane) + win.frame.tcount)
+
+// Per-instance clip for everything declared while set: quads,
+// text/glyphs, and images. Clip w or h <= 0 means no clip.
+// window_frame resets it each frame. The rounded variant's
+// corner radius applies to the quad lane (params.w); glyph and
+// image lanes still clip rectangular (recorded gap).
+dfn window_clip(win: Window, x: Float, y: Float, w: Float, h: Float) -> Unit:
+    var s = window_scale(win)
+    frame_clip(win.frame, x * s, y * s, w * s, h * s)
+    glyph_lane_clip(win.lane, x * s, y * s, w * s, h * s)
+
+dfn window_clip_rounded(win: Window, x: Float, y: Float, w: Float, h: Float, radius: Float) -> Unit:
+    var s = window_scale(win)
+    frame_clip_rounded(win.frame, x * s, y * s, w * s, h * s, radius * s)
+    glyph_lane_clip(win.lane, x * s, y * s, w * s, h * s)
+
+dfn window_clip_clear(win: Window) -> Unit:
+    frame_clip_clear(win.frame)
+    glyph_lane_clip_clear(win.lane)
+
+// Draw text with its baseline at y (logical); the glyphs
+// rasterize at size_px * window_scale device pixels and the
+// returned advance is logical. The scale is re-derived after
+// the FFI-heavy impl call rather than held in a Float local
+// across it (compiler trap, backend-gaps.md).
 dfn window_text(win: Window, x: Float, baseline: Float, size_px: Int, s: Str, c: Int) -> Float:
-    return _window_text_impl(win, x, baseline, size_px, s, c)
+    var advance = _window_text_impl(win, x * window_scale(win), baseline * window_scale(win), _scaled_size_px(win, size_px), s, c)
+    return advance / window_scale(win)
 
 dfn window_text_measure(win: Window, size_px: Int, s: Str) -> Float:
-    return _window_measure_impl(win, size_px, s)
+    var advance = _window_measure_impl(win, _scaled_size_px(win, size_px), s)
+    return advance / window_scale(win)
+
+// The window's text host as the unified TextHost type, on every
+// target (DirectWrite on Windows, HarfBuzz/FreeType on Linux).
+dfn window_text_host(win: Window) -> TextHost:
+    return _window_text_host_impl(win)
 
 dfn window_text_centered(win: Window, cx: Float, baseline: Float, size_px: Int, s: Str, c: Int) -> Unit:
     // Park cx/baseline in the handle before measuring: measuring
@@ -625,13 +1648,14 @@ dfn window_text_centered(win: Window, cx: Float, baseline: Float, size_px: Int, 
 dfn window_image(win: Window, x: Float, y: Float, w: Float, h: Float, pixels: [Int], pixels_w: Int, pixels_h: Int) -> Unit:
     if pixels_w != win.image_w or pixels_h != win.image_h or win.image_version == 0:
         window_image_update(win, pixels, pixels_w, pixels_h)
-    var base = win.image_count * 12
-    while len(win.image_lane) < base + 12:
+    var base = win.image_count * 16
+    while len(win.image_lane) < base + 16:
         push(win.image_lane, 0.0)
-    win.image_lane[base] = x
-    win.image_lane[base + 1] = y
-    win.image_lane[base + 2] = w
-    win.image_lane[base + 3] = h
+    var s = window_scale(win)
+    win.image_lane[base] = x * s
+    win.image_lane[base + 1] = y * s
+    win.image_lane[base + 2] = w * s
+    win.image_lane[base + 3] = h * s
     win.image_lane[base + 4] = 0.0
     win.image_lane[base + 5] = 0.0
     win.image_lane[base + 6] = 1.0
@@ -640,6 +1664,10 @@ dfn window_image(win: Window, x: Float, y: Float, w: Float, h: Float, pixels: [I
     win.image_lane[base + 9] = 1.0
     win.image_lane[base + 10] = 1.0
     win.image_lane[base + 11] = 1.0
+    win.image_lane[base + 12] = win.frame.clip_x
+    win.image_lane[base + 13] = win.frame.clip_y
+    win.image_lane[base + 14] = win.frame.clip_w
+    win.image_lane[base + 15] = win.frame.clip_h
     win.image_count = win.image_count + 1
 
 dfn window_image_update(win: Window, pixels: [Int], pixels_w: Int, pixels_h: Int) -> Unit:
@@ -663,11 +1691,25 @@ dfn window_atlas_summary(win: Window) -> Str:
     return atlas_summary(win.atlas)
 
 // Read one presented pixel back (packed RGBA, -1 when the
-// backend cannot: Windows/wasm). For tests and proofs.
+// backend cannot: Windows/wasm). x/y are logical points,
+// converted to the physical pixel under them. For tests.
 dfn window_read_pixel(win: Window, x: Int, y: Int) -> Int:
     if not win.ok:
         return 0 - 1
-    return _window_read_pixel_impl(win, x, y)
+    var s = window_scale(win)
+    return _window_read_pixel_impl(win, int(float(x) * s + 0.5), int(float(y) * s + 0.5))
+
+// True when the last presented frame drew its glass panes
+// with real backdrop blur (phase 33 live presenters); false
+// when the frame had no panes, the host has no backdrop pass
+// (wasm), or allocation failure fell back to the mode-7
+// translucent quads. window_glass_fallbacks counts fallback
+// frames since open.
+dfn window_glass_active(win: Window) -> Bool:
+    return _window_glass_active_impl(win)
+
+dfn window_glass_fallbacks(win: Window) -> Int:
+    return _window_glass_fallbacks_impl(win)
 
 dfn window_close(win: Window) -> Unit:
     if win.ok:

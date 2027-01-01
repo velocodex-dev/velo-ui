@@ -42,6 +42,7 @@ struct TextHost:
     s_ft_done_face: Int
     s_ft_done_lib: Int
     s_hb_buffer_reset: Int
+    s_hb_ot_metrics: Int
     hb_buffer: Int
     cstr: Ptr
     cstr_cap: Int
@@ -52,6 +53,13 @@ struct TextHost:
     sh_y_offset: [Float]
     sh_count: Int
     sh_width: Float
+    // Phase 38: per-open font identity for the glyph atlas
+    // key. Glyph ids are only unique within one face, so a
+    // key of (glyph, size) collided across the bundled
+    // hosts (JetBrainsMono '3' at 12px hit Inter 'k' at
+    // 12px in the demo code gutter). The Windows lane fixed
+    // the same bug with face_kind in phase 28.
+    font_id: Int
 
 // One shaped run: glyph ids in visual order with 26.6-fixed-point
 // advances/offsets already converted to pixels (Float).
@@ -111,8 +119,12 @@ dfn _th_r64(p: Int, off: Int) -> Int:
 
 // Open a font file (TTF/OTF) for shaping + rasterizing.
 // host.ok is false when HarfBuzz/FreeType or the font is missing.
+var _th_next_font_id = 1
+
 dfn text_host_open(font_path: Str) -> TextHost:
-    var h = TextHost(false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, _th_null(), 0, _th_null(), make_array(0, 0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), 0, 0.0)
+    var h = TextHost(false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, _th_null(), 0, _th_null(), make_array(0, 0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), 0, 0.0, 0)
+    h.font_id = _th_next_font_id
+    _th_next_font_id = _th_next_font_id + 1
     var hb = @dlopen("libharfbuzz.so.0")
     var ft = @dlopen("libfreetype.so.6")
     var hb_bits = 0
@@ -134,6 +146,7 @@ dfn text_host_open(font_path: Str) -> TextHost:
     h.s_hb_glyph_positions = _th_sym(hb, "hb_buffer_get_glyph_positions")
     h.s_hb_buffer_destroy = _th_sym(hb, "hb_buffer_destroy")
     h.s_hb_buffer_reset = _th_sym(hb, "hb_buffer_reset")
+    h.s_hb_ot_metrics = _th_sym(hb, "hb_ot_metrics_get_position")
     h.s_hb_font_destroy = _th_sym(hb, "hb_font_destroy")
     h.s_hb_face_destroy = _th_sym(hb, "hb_face_destroy")
     h.s_hb_blob_destroy = _th_sym(hb, "hb_blob_destroy")
@@ -269,6 +282,11 @@ dfn text_measure(h: TextHost, s: Str, size_px: Int) -> Float:
     return _th_shape_into(h, s, size_px)
 
 // Ascender in pixels at size_px (baseline offset from run top).
+// FT_Face.size@160 -> FT_SizeRec {face@0, generic@8 (16 bytes),
+// metrics@24}; FT_Size_Metrics {x_ppem u16@0, y_ppem@2,
+// x_scale@8, y_scale@16, ascender@24, descender@32, ...} with
+// FT_Pos fields 8 bytes on LP64, so metrics.ascender is at
+// size_rec+48 and metrics.descender at size_rec+56 (26.6).
 dfn text_ascender(h: TextHost, size_px: Int) -> Float:
     if not h.ok or size_px <= 0:
         return float(size_px) * 0.8
@@ -276,9 +294,59 @@ dfn text_ascender(h: TextHost, size_px: Int) -> Float:
     var size_rec = _th_r64(h.ft_face, 160)
     if size_rec == 0:
         return float(size_px) * 0.8
-    // FT_SizeRec.metrics.ascender (26.6 fixed point)
     return float(_th_i32(size_rec, 48)) / 64.0
 
+// Descender in pixels at size_px, positive magnitude below the
+// baseline. FreeType stores it negative (size_rec+56, see
+// text_ascender); closed host / zero falls back to 0.2 em.
+dfn text_descender(h: TextHost, size_px: Int) -> Float:
+    if not h.ok or size_px <= 0:
+        return float(size_px) * 0.2
+    _th_set_size(h, size_px)
+    var size_rec = _th_r64(h.ft_face, 160)
+    if size_rec == 0:
+        return float(size_px) * 0.2
+    var desc = _th_i32(size_rec, 56)
+    if desc == 0:
+        return float(size_px) * 0.2
+    if desc < 0:
+        desc = 0 - desc
+    return float(desc) / 64.0
+
+// Cap height in pixels at size_px: the optical height
+// framework code centres on (baseline = centre + cap/2,
+// top = baseline - ascender). HarfBuzz OS/2 sCapHeight via
+// hb_ot_metrics_get_position(font, 'cpht', &pos); the font
+// scale is size_px*64 (_th_set_size), so pos is 26.6 pixels.
+// Missing symbol/tag or non-positive pos falls back to 0.72 em.
+dfn text_cap_height(h: TextHost, size_px: Int) -> Float:
+    if not h.ok or size_px <= 0 or h.s_hb_ot_metrics == 0:
+        return float(size_px) * 0.72
+    _th_set_size(h, size_px)
+    // Reuse the 4-byte count cell as the hb_position_t out
+    // param (sequential use only) -- no per-call allocation.
+    var pos_p = h.count_p
+    var pos_bits = 0
+    [unlock-memory-partial]:
+        pos_bits = @pbits(pos_p)
+    if pos_bits == 0:
+        h.count_p = _th_zero(4)
+        pos_p = h.count_p
+    [unlock-memory-partial]:
+        @store_u32(pos_p, 0)
+    var found = 0
+    [unlock-memory-partial]:
+        found = @call_ptr(@pfrombits(h.s_hb_ot_metrics), h.hb_font, 0x63706874, pos_p)
+    if found == 0:
+        return float(size_px) * 0.72
+    var pos = 0
+    [unlock-memory-partial]:
+        pos = @load_u32(pos_p)
+    if pos >= 2147483648:
+        pos = pos - 4294967296
+    if pos <= 0:
+        return float(size_px) * 0.72
+    return float(pos) / 64.0
 
 // pow(x, 2.2) / pow(x, 1/2.2) via sqrt chain over the binary
 // expansion of the fraction -- no std:math import leaking names
@@ -327,6 +395,27 @@ dfn _th_enc(v: Float) -> Int:
     if e > 255:
         e = 255
     return e
+
+// Glyph contrast correction (phase 28), software twin of
+// the glyph shaders: coverage a -> a*(k+1)/(a*k+1) with
+// k = 1.2 * (1 - fg sRGB luminance). Dark-on-light stems
+// stop washing out in the linear blend; light text on
+// dark (k ~ 0) is unchanged. Returns the effective alpha
+// byte for a coverage byte under foreground colour c
+// (colour alpha applied after the curve, like the GPU).
+dfn text_contrast_alpha(cover: Int, c: Int) -> Int:
+    var lum = (0.2126 * float(color_r(c)) + 0.7152 * float(color_g(c)) + 0.0722 * float(color_b(c))) / 255.0
+    var k = 1.2 * (1.0 - lum)
+    if k < 0.0:
+        k = 0.0
+    var a = float(cover) / 255.0
+    var curved = a * (k + 1.0) / (a * k + 1.0)
+    var out = int(curved * float(color_a(c)) + 0.5)
+    if out < 0:
+        return 0
+    if out > 255:
+        return 255
+    return out
 
 dfn _th_blend(dst: Int, r: Int, g: Int, b: Int, a: Int) -> Int:
     if a >= 255:
@@ -415,7 +504,7 @@ dfn text_draw(h: TextHost, pixels: [Int], width: Int, height: Int, x: Float, y: 
                                     cover = @load_u8(@pfrombits(buffer + row * pitch + col))
                                 if cover > 0:
                                     var idx = py * width + px
-                                    pixels[idx] = _th_blend(pixels[idx], color_r(c), color_g(c), color_b(c), cover * color_a(c) / 255)
+                                    pixels[idx] = _th_blend(pixels[idx], color_r(c), color_g(c), color_b(c), text_contrast_alpha(cover, c))
                             col = col + 1
                     row = row + 1
         pen_x = pen_x + h.sh_x_advance[gi]
@@ -425,10 +514,22 @@ dfn text_draw(h: TextHost, pixels: [Int], width: Int, height: Int, x: Float, y: 
 // Draw every text lane of a frame over an already-rasterized quad
 // buffer, in the given color. This is the headless present path:
 // rasterize(frame) + text_draw_frame(host, frame, pixels, ...).
+// That order puts all text over all quads; for ordered segments
+// interleave rasterize_quads_range with text_draw_frame_range
+// per boundary instead (segment glyph_end counts text runs in
+// this path), then rasterize_tris last.
 dfn text_draw_frame(h: TextHost, f: Frame, pixels: [Int], width: Int, height: Int, c: Int) -> Int:
+    return text_draw_frame_range(h, f, pixels, width, height, c, 0, f.tcount)
+
+dfn text_draw_frame_range(h: TextHost, f: Frame, pixels: [Int], width: Int, height: Int, c: Int, t_from: Int, t_to: Int) -> Int:
     var drawn = 0
-    var i = 0
-    while i < f.tcount:
+    var i = t_from
+    if i < 0:
+        i = 0
+    var t_end = t_to
+    if t_end > f.tcount:
+        t_end = f.tcount
+    while i < t_end:
         var w = text_draw(h, pixels, width, height, f.tx[i], f.ty[i], int(f.tsize[i]), f.texts[i], c)
         if w > 0.0:
             drawn = drawn + 1
@@ -505,7 +606,7 @@ dfn atlas_add_run(atlas: GlyphAtlas, host: TextHost, lane: GlyphLane, x: Float, 
     var gi = 0
     while gi < host.sh_count:
         var subbin = _th_subbin(pen_x + host.sh_x_offset[gi])
-        var key = host.sh_glyphs[gi] * 4 + subbin
+        var key = (host.sh_glyphs[gi] * 4 + subbin) * 100000 + host.font_id
         var slot = atlas_lookup(atlas, key, size_px)
         if slot < 0:
             var bmp = text_glyph_bitmap_subbin(host, host.sh_glyphs[gi], size_px, subbin)

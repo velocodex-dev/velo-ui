@@ -1,12 +1,24 @@
 // velo-ui Windows text host: DirectWrite grayscale glyphs into
 // the shared GlyphAtlas for a D3D12 host. Clean native port of
 // the principles that make modern Windows UI text read sharp:
-// Segoe UI Variable Text when present, natural-symmetric
-// rendering with grid fitting, fractional advances, and four
-// quarter-pixel horizontal subbins instead of snapping every
-// glyph to a whole pixel. No headers, no C shim: dwrite.dll is
-// dlopened and COM layouts are written by hand. ASCII 32..126;
-// off Windows open fails closed (ok=false).
+// Segoe UI Variable Text when present, grid fitting, fractional
+// advances, and four quarter-pixel horizontal subbins instead
+// of snapping every glyph to a whole pixel. Rendering mode is
+// NATURAL below 24 device px and NATURAL_SYMMETRIC at/above
+// (phase 28: symmetric hinting thins small stems). Each host
+// carries the face its requested font file names (phase 28):
+// Inter Medium/SemiBold/Bold map to Segoe weights
+// 500/600/700, JetBrains Mono to Cascadia Mono/Code or
+// Consolas; the face kind is part of every atlas/advance key
+// because hosts share one atlas. No headers, no C shim:
+// dwrite.dll is dlopened and COM layouts are written by hand.
+// UTF-8 input is decoded to codepoints (invalid bytes become
+// U+FFFD); glyphs missing from the primary face fall back to
+// Segoe UI Symbol. Off Windows open fails closed (ok=false).
+// History: until 2026-12-31 this host gated bytes to ASCII
+// 32..126, so every non-ASCII symbol (checkbox check, chip
+// close, chevrons) and user text silently vanished on
+// Windows while Linux/HarfBuzz drew it.
 
 import "glyph_atlas.velo"
 import "std:math"
@@ -18,15 +30,39 @@ import "pkg:velo-gpu/d3d12"
 struct WinText:
     ok: Bool
     factory: Int
-    face_regular: Int
-    face_semibold: Int
-    upem_regular: Int
-    upem_semibold: Int
+    // Primary face chosen at open from the requested font
+    // (phase 28): kind 0..5 = sans 400/500/600/700, mono
+    // 400/700; weight is the DirectWrite weight requested.
+    // kind enters atlas/advance keys (symbol fallback = 6)
+    // so hosts sharing one atlas never collide.
+    face_primary: Int
+    face_symbol: Int
+    upem_primary: Int
+    upem_symbol: Int
+    kind_primary: Int
+    weight_req: Int
     scratch: Ptr
     adv_code: [Int]
     adv_size: [Int]
+    adv_face: [Int]
     adv_val: [Float]
     adv_count: Int
+    // Real DWRITE_FONT_METRICS as em ratios of the primary
+    // face (ascent / descent / capHeight over
+    // designUnitsPerEm), read once at open. Fallbacks
+    // 0.8 / 0.2 / 0.72 until then / if zero.
+    asc_primary: Float
+    desc_primary: Float
+    cap_primary: Float
+    // Decode/resolve scratch (phase 25): tuple returns per
+    // codepoint leaked under arena reclaim on Windows
+    // (~3 tuples/char in paint), so results land here.
+    dec_code: Int
+    dec_next: Int
+    res_face: Int
+    res_gid: Int
+    res_kind: Int
+    res_upem: Int
 
 dfn _wt_null() -> Ptr:
     [unlock-memory-partial]:
@@ -145,19 +181,107 @@ dfn _wt_face(collection: Int, family: Str, weight: Int) -> Int:
         return 0
     return _wt_r64(out, 0)
 
-dfn _wt_upem(face: Int) -> Int:
+// IDWriteFontFace::GetMetrics (vtable slot 8) fills
+// DWRITE_FONT_METRICS (20 bytes): designUnitsPerEm u16@0,
+// ascent u16@2, descent u16@4 (positive magnitude), lineGap
+// i16@6, capHeight u16@8, xHeight u16@10, then underline /
+// strikethrough. Returns (upem, ascent, descent, cap) with
+// the last three as em ratios; zero fields fall back to
+// 0.8 / 0.2 / 0.72 em so callers never centre on a zero.
+dfn _wt_face_metrics(face: Int) -> (Int, Float, Float, Float):
     var metrics = _wt_zero(20)
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(_wt_vt(face, 8)), face, metrics)
     var upem = 0
+    var ascent = 0
+    var descent = 0
+    var cap = 0
     [unlock-memory-partial]:
         upem = @load_u16(metrics)
+        ascent = @load_u16(@pfrombits(@pbits(metrics) + 2))
+        descent = @load_u16(@pfrombits(@pbits(metrics) + 4))
+        cap = @load_u16(@pfrombits(@pbits(metrics) + 8))
     if upem <= 0:
-        return 2048
-    return upem
+        return (2048, 0.8, 0.2, 0.72)
+    var asc_ratio = float(ascent) / float(upem)
+    if asc_ratio <= 0.0:
+        asc_ratio = 0.8
+    var desc_ratio = float(descent) / float(upem)
+    if desc_ratio <= 0.0:
+        desc_ratio = 0.2
+    var cap_ratio = float(cap) / float(upem)
+    if cap_ratio <= 0.0:
+        cap_ratio = 0.72
+    return (upem, asc_ratio, desc_ratio, cap_ratio)
+
+// Case-insensitive ASCII substring test (font file names).
+dfn _wt_contains(hay: Str, needle: Str) -> Bool:
+    if len(needle) == 0 or len(needle) > len(hay):
+        return false
+    var i = 0
+    while i + len(needle) <= len(hay):
+        var j = 0
+        var same = true
+        while j < len(needle):
+            var a = hay[i + j]
+            var b = needle[j]
+            if a >= 65 and a <= 90:
+                a = a + 32
+            if b >= 65 and b <= 90:
+                b = b + 32
+            if a != b:
+                same = false
+            j = j + 1
+        if same:
+            return true
+        i = i + 1
+    return false
+
+// Face kind requested by a font path/name (phase 28): the
+// bundled set is Inter-Regular/Medium/SemiBold/Bold +
+// JetBrainsMono-Regular/Bold; DejaVu/Noto/Liberation
+// fallbacks follow the same name rules. Kinds: 0 sans 400,
+// 1 sans 500, 2 sans 600, 3 sans 700, 4 mono 400,
+// 5 mono 700. SemiBold is tested before Bold (it contains
+// "bold"); mono before weight so JetBrainsMono-Bold is
+// mono bold, not sans bold.
+dfn _wt_request_kind(font_path: Str) -> Int:
+    if _wt_contains(font_path, "mono"):
+        if _wt_contains(font_path, "bold"):
+            return 5
+        return 4
+    if _wt_contains(font_path, "semibold") or _wt_contains(font_path, "semi-bold"):
+        return 2
+    if _wt_contains(font_path, "bold"):
+        return 3
+    if _wt_contains(font_path, "medium"):
+        return 1
+    return 0
+
+dfn _wt_kind_weight(kind: Int) -> Int:
+    if kind == 1:
+        return 500
+    if kind == 2:
+        return 600
+    if kind == 3 or kind == 5:
+        return 700
+    return 400
+
+// DWRITE_RENDERING_MODE for a device size (phase 28):
+// NATURAL (4) below 24px, NATURAL_SYMMETRIC (5) at/above.
+dfn _wt_rendering_mode(size_px: Int) -> Int:
+    if size_px < 24:
+        return 4
+    return 5
+
+dfn _wt_closed(kind: Int) -> WinText:
+    return WinText(false, 0, 0, 0, 2048, 2048, kind, _wt_kind_weight(kind), _wt_zero(256), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), 0, 0.8, 0.2, 0.72, 0, 0, 0, 0, 0, 2048)
 
 dfn win_text_open() -> WinText:
-    var h = WinText(false, 0, 0, 0, 2048, 2048, _wt_zero(256), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), 0)
+    return win_text_open_kind(0)
+
+dfn win_text_open_kind(kind: Int) -> WinText:
+    var h = _wt_closed(kind)
     var lib = @dlopen("dwrite.dll")
     if _wt_bits(lib) == 0:
         return h
@@ -178,26 +302,42 @@ dfn win_text_open() -> WinText:
     if _wt_u32(hr) != 0:
         return h
     var collection = _wt_r64(out, 0)
-    h.face_regular = _wt_face(collection, "Segoe UI Variable Text", 400)
-    if h.face_regular == 0:
-        h.face_regular = _wt_face(collection, "Segoe UI", 400)
-    h.face_semibold = _wt_face(collection, "Segoe UI Variable Text", 600)
-    if h.face_semibold == 0:
-        h.face_semibold = _wt_face(collection, "Segoe UI", 600)
+    // Primary face for this host's kind (phase 28).
+    // GetFirstMatchingFont (slot 7 in _wt_face) returns the
+    // closest weight the family has, so requesting
+    // 500/600/700 is honoured even where a family ships
+    // fewer weights. Mono falls Cascadia Mono -> Cascadia
+    // Code -> Consolas -> Segoe (never a closed host just
+    // because the mono family is absent).
+    var weight = h.weight_req
+    if kind >= 4:
+        h.face_primary = _wt_face(collection, "Cascadia Mono", weight)
+        if h.face_primary == 0:
+            h.face_primary = _wt_face(collection, "Cascadia Code", weight)
+        if h.face_primary == 0:
+            h.face_primary = _wt_face(collection, "Consolas", weight)
+    if h.face_primary == 0:
+        h.face_primary = _wt_face(collection, "Segoe UI Variable Text", weight)
+    if h.face_primary == 0:
+        h.face_primary = _wt_face(collection, "Segoe UI", weight)
+    if h.face_primary == 0 and weight != 400:
+        h.face_primary = _wt_face(collection, "Segoe UI Variable Text", 400)
+        if h.face_primary == 0:
+            h.face_primary = _wt_face(collection, "Segoe UI", 400)
+    h.face_symbol = _wt_face(collection, "Segoe UI Symbol", 400)
     _wt_release(collection)
-    if h.face_regular == 0:
+    if h.face_primary == 0:
         return h
-    if h.face_semibold == 0:
-        h.face_semibold = h.face_regular
-    h.upem_regular = _wt_upem(h.face_regular)
-    h.upem_semibold = _wt_upem(h.face_semibold)
+    let (upem_p, asc_p, desc_p, cap_p) = _wt_face_metrics(h.face_primary)
+    h.upem_primary = upem_p
+    h.asc_primary = asc_p
+    h.desc_primary = desc_p
+    h.cap_primary = cap_p
+    if h.face_symbol != 0:
+        let (upem_y, asc_y, desc_y, cap_y) = _wt_face_metrics(h.face_symbol)
+        h.upem_symbol = upem_y
     h.ok = true
     return h
-
-dfn _wt_face_for(h: WinText, size_px: Int) -> Int:
-    if size_px >= 28:
-        return h.face_semibold
-    return h.face_regular
 
 dfn _wt_glyph_index(h: WinText, face: Int, code: Int) -> Int:
     var cp = _wt_scratch(h, 0, 4)
@@ -213,16 +353,80 @@ dfn _wt_glyph_index(h: WinText, face: Int, code: Int) -> Int:
         v = @load_u16(gid)
     return v
 
+// Resolve (face, gid, face_kind, upem) for a codepoint into
+// h.res_*: the host's primary face first (its requested
+// weight/mono, phase 28 -- size no longer picks the face),
+// Segoe UI Symbol when the primary has no glyph (gid 0).
+// face_kind (primary kind 0..5, symbol 6) enters atlas/
+// advance keys so the same codepoint from two hosts/faces
+// sharing one atlas never collides.
+dfn _wt_resolve(h: WinText, code: Int, size_px: Int) -> Unit:
+    var face = h.face_primary
+    var gid = _wt_glyph_index(h, face, code)
+    h.res_face = face
+    h.res_gid = gid
+    h.res_kind = h.kind_primary
+    h.res_upem = h.upem_primary
+    if gid == 0 and h.face_symbol != 0 and h.face_symbol != face:
+        var sgid = _wt_glyph_index(h, h.face_symbol, code)
+        if sgid != 0:
+            h.res_face = h.face_symbol
+            h.res_gid = sgid
+            h.res_kind = 6
+            h.res_upem = h.upem_symbol
+    return
+
+// Decode one UTF-8 codepoint at byte i into h.dec_code /
+// h.dec_next. Invalid/truncated/overlong/surrogate
+// sequences yield U+FFFD advancing one byte, never looping.
+dfn _wt_decode(h: WinText, s: Str, i: Int) -> Unit:
+    var b0 = s[i]
+    if b0 < 128:
+        h.dec_code = b0
+        h.dec_next = i + 1
+        return
+    if b0 >= 194 and b0 <= 223 and i + 1 < len(s):
+        var b1 = s[i + 1]
+        if b1 >= 128 and b1 <= 191:
+            h.dec_code = (b0 - 192) * 64 + (b1 - 128)
+            h.dec_next = i + 2
+            return
+    if b0 >= 224 and b0 <= 239 and i + 2 < len(s):
+        var b1 = s[i + 1]
+        var b2 = s[i + 2]
+        if b1 >= 128 and b1 <= 191 and b2 >= 128 and b2 <= 191:
+            var cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+            if cp >= 2048 and (cp < 55296 or cp > 57343):
+                h.dec_code = cp
+                h.dec_next = i + 3
+                return
+    if b0 >= 240 and b0 <= 244 and i + 3 < len(s):
+        var b1 = s[i + 1]
+        var b2 = s[i + 2]
+        var b3 = s[i + 3]
+        if b1 >= 128 and b1 <= 191 and b2 >= 128 and b2 <= 191 and b3 >= 128 and b3 <= 191:
+            var cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+            if cp >= 65536 and cp <= 1114111:
+                h.dec_code = cp
+                h.dec_next = i + 4
+                return
+    h.dec_code = 65533
+    h.dec_next = i + 1
+    return
+
 dfn win_text_advance(h: WinText, code: Int, size_px: Int) -> Float:
     if h.ok == false:
         return 0.0
+    _wt_resolve(h, code, size_px)
+    var face = h.res_face
+    var gid = h.res_gid
+    var face_kind = h.res_kind
+    var upem_r = h.res_upem
     var ci = 0
     while ci < h.adv_count:
-        if h.adv_code[ci] == code and h.adv_size[ci] == size_px:
+        if h.adv_code[ci] == code and h.adv_size[ci] == size_px and h.adv_face[ci] == face_kind:
             return h.adv_val[ci]
         ci = ci + 1
-    var face = _wt_face_for(h, size_px)
-    var gid = _wt_glyph_index(h, face, code)
     var ids = _wt_scratch(h, 16, 2)
     [unlock-memory-partial]:
         @store_u16(ids, gid)
@@ -235,28 +439,32 @@ dfn win_text_advance(h: WinText, code: Int, size_px: Int) -> Float:
     var adv = 0
     [unlock-memory-partial]:
         adv = @load_u32(@pfrombits(@pbits(metrics) + 4))
-    var upem = h.upem_regular
-    if size_px >= 28:
-        upem = h.upem_semibold
-    var result = float(adv) * float(size_px) / float(upem)
+    var result = float(adv) * float(size_px) / float(upem_r)
     if h.adv_count >= len(h.adv_code):
         push(h.adv_code, code)
         push(h.adv_size, size_px)
+        push(h.adv_face, face_kind)
         push(h.adv_val, result)
     else:
         h.adv_code[h.adv_count] = code
         h.adv_size[h.adv_count] = size_px
+        h.adv_face[h.adv_count] = face_kind
         h.adv_val[h.adv_count] = result
     h.adv_count = h.adv_count + 1
     return result
 
 dfn _wt_glyph(h: WinText, atlas: GlyphAtlas, code: Int, size_px: Int, subbin: Int) -> Int:
-    var key = code * 4 + subbin
+    _wt_resolve(h, code, size_px)
+    var face = h.res_face
+    var gid = h.res_gid
+    var face_kind = h.res_kind
+    var upem_r = h.res_upem
+    // Kind multiplier 8 (kinds 0..6): the old *4 collided
+    // once kinds passed 3 (phase 28 weight/mono hosts).
+    var key = (code * 4 + subbin) * 8 + face_kind
     var slot = atlas_lookup(atlas, key, size_px)
     if slot >= 0:
         return slot
-    var face = _wt_face_for(h, size_px)
-    var gid = _wt_glyph_index(h, face, code)
     var ids = _wt_scratch(h, 64, 2)
     [unlock-memory-partial]:
         @store_u16(ids, gid)
@@ -279,7 +487,7 @@ dfn _wt_glyph(h: WinText, atlas: GlyphAtlas, code: Int, size_px: Int, subbin: In
     var out = _wt_scratch(h, 168, 8)
     var hr = 0
     [unlock-memory-partial]:
-        hr = @call_ptr(@pfrombits(_wt_vt(h.factory, 31)), h.factory, run, matrix, 5, 0, 2, 1, float(subbin) * 0.25, 0.0, out)
+        hr = @call_ptr(@pfrombits(_wt_vt(h.factory, 31)), h.factory, run, matrix, _wt_rendering_mode(size_px), 0, 2, 1, float(subbin) * 0.25, 0.0, out)
     if _wt_u32(hr) != 0:
         return 0 - 1
     var analysis = _wt_r64(out, 0)
@@ -319,8 +527,10 @@ dfn win_text_add(h: WinText, atlas: GlyphAtlas, lane: GlyphLane, x: Float, basel
     var base = round(baseline)
     var i = 0
     while i < len(s):
-        var code = s[i]
-        if code >= 32 and code < 127:
+        _wt_decode(h, s, i)
+        var code = h.dec_code
+        i = h.dec_next
+        if code >= 32 and code != 127 and (code < 128 or code >= 160):
             var fl = floor(pen)
             var subbin = int((pen - fl) * 4.0 + 0.5)
             if subbin >= 4:
@@ -330,7 +540,6 @@ dfn win_text_add(h: WinText, atlas: GlyphAtlas, lane: GlyphLane, x: Float, basel
             if slot >= 0:
                 glyph_lane_push(lane, atlas, slot, fl, base, 0.0, 0.0, c)
             pen = pen + win_text_advance(h, code, size_px)
-        i = i + 1
     return pen - x
 
 dfn win_text_measure(h: WinText, size_px: Int, s: Str) -> Float:
@@ -339,7 +548,94 @@ dfn win_text_measure(h: WinText, size_px: Int, s: Str) -> Float:
     var w = 0.0
     var i = 0
     while i < len(s):
-        if s[i] >= 32 and s[i] < 127:
-            w = w + win_text_advance(h, s[i], size_px)
-        i = i + 1
+        _wt_decode(h, s, i)
+        var code = h.dec_code
+        i = h.dec_next
+        if code >= 32 and code != 127 and (code < 128 or code >= 160):
+            w = w + win_text_advance(h, code, size_px)
     return w
+
+// ----------------------------------------------------------------
+// Unified TextHost surface (phase 14, Windows packaging): the
+// same type and function names the Linux/wasm text host exposes,
+// backed by DirectWrite WinText, so framework code written
+// against TextHost builds for windows_x64 unchanged. The font
+// path names the requested face (phase 28): Inter
+// Medium/SemiBold/Bold -> Segoe 500/600/700, JetBrains Mono
+// -> Cascadia/Consolas (see _wt_request_kind); loading the
+// bundled font file itself into a private collection is a
+// recorded gap. An empty path is a closed host, matching Linux.
+struct TextHost:
+    ok: Bool
+    win: WinText
+
+dfn text_host_open(font_path: Str) -> TextHost:
+    if len(font_path) == 0:
+        return TextHost(false, _wt_closed(0))
+    var w = win_text_open_kind(_wt_request_kind(font_path))
+    return TextHost(w.ok, w)
+
+dfn text_measure(h: TextHost, s: Str, size_px: Int) -> Float:
+    if not h.ok:
+        return 0.0
+    return win_text_measure(h.win, size_px, s)
+
+// Real primary-face metrics in pixels at size_px (the face
+// this host requested at open, phase 28). Ascender is
+// the baseline offset from run top; descender is the positive
+// magnitude below the baseline; cap height is the optical
+// height framework code centres on (baseline = centre + cap/2,
+// top = baseline - ascender). Closed host / zero ratio falls
+// back to 0.8 / 0.2 / 0.72 em.
+dfn text_ascender(h: TextHost, size_px: Int) -> Float:
+    if not h.ok or not h.win.ok or size_px <= 0:
+        return float(size_px) * 0.8
+    var ratio = h.win.asc_primary
+    if ratio <= 0.0:
+        ratio = 0.8
+    return ratio * float(size_px)
+
+dfn text_descender(h: TextHost, size_px: Int) -> Float:
+    if not h.ok or not h.win.ok or size_px <= 0:
+        return float(size_px) * 0.2
+    var ratio = h.win.desc_primary
+    if ratio <= 0.0:
+        ratio = 0.2
+    return ratio * float(size_px)
+
+dfn text_cap_height(h: TextHost, size_px: Int) -> Float:
+    if not h.ok or not h.win.ok or size_px <= 0:
+        return float(size_px) * 0.72
+    var ratio = h.win.cap_primary
+    if ratio <= 0.0:
+        ratio = 0.72
+    return ratio * float(size_px)
+
+dfn atlas_add_run(atlas: GlyphAtlas, host: TextHost, lane: GlyphLane, x: Float, y: Float, size_px: Int, s: Str, c: Int) -> Float:
+    if not host.ok or size_px <= 0 or len(s) == 0:
+        return 0.0
+    var baseline = y + text_ascender(host, size_px)
+    return win_text_add(host.win, atlas, lane, x, baseline, size_px, s, c)
+
+// Release the DirectWrite COM objects. face_symbol may
+// alias face_primary in principle, so it is released only
+// when distinct. Pointers are zeroed on this handle;
+// aliased struct copies must not be closed twice.
+dfn win_text_close(h: WinText) -> Unit:
+    if h.face_symbol != 0 and h.face_symbol != h.face_primary:
+        _wt_release(h.face_symbol)
+    if h.face_primary != 0:
+        _wt_release(h.face_primary)
+    if h.factory != 0:
+        _wt_release(h.factory)
+    h.face_symbol = 0
+    h.face_primary = 0
+    h.factory = 0
+    h.ok = false
+    return
+
+dfn text_host_close(h: TextHost) -> Unit:
+    if h.ok:
+        win_text_close(h.win)
+    h.ok = false
+    return

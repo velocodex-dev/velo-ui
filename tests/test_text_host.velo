@@ -14,6 +14,10 @@ dfn check(cond: Bool, msg: Str) -> Unit:
 var missing = text_host_open("/nonexistent/font.ttf")
 check(not missing.ok, "missing font fail-closed")
 check(text_measure(missing, "hello", 16) == 0.0, "missing host measures 0")
+// closed host metrics fall back to 0.8 / 0.2 / 0.72 em
+check(text_ascender(missing, 100) == 80.0, "closed ascender fallback")
+check(text_descender(missing, 100) == 20.0, "closed descender fallback")
+check(text_cap_height(missing, 100) == 72.0, "closed cap fallback")
 
 var host = text_host_open("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
 if not host.ok:
@@ -38,6 +42,16 @@ var w32 = text_measure(host, "Velocodex", 32)
 println("Velocodex w16=" + str(w16) + " w32=" + str(w32))
 check(w16 > 0.0 and w32 > w16 * 1.8 and w32 < w16 * 2.2, "measure scales with size")
 check(text_ascender(host, 32) > 16.0 and text_ascender(host, 32) < 40.0, "ascender sane")
+// real metrics: descender is a positive magnitude below the
+// baseline, cap height sits below the ascender (DejaVu has no
+// OS/2 sCapHeight, so its cap is the 0.72em fallback; Noto's
+// is real -- both land in this range)
+var desc32 = text_descender(host, 32)
+var cap32 = text_cap_height(host, 32)
+println("metrics@32 asc=" + str(text_ascender(host, 32)) + " desc=" + str(desc32) + " cap=" + str(cap32))
+check(desc32 > 2.0 and desc32 < 16.0, "descender sane positive")
+check(cap32 > 16.0 and cap32 < text_ascender(host, 32), "cap height sane below ascender")
+check(text_cap_height(host, 64) > cap32 * 1.8 and text_cap_height(host, 64) < cap32 * 2.2, "cap height scales with size")
 
 // raster: drawing a run inks pixels, empty run does not
 var W = 320
@@ -72,6 +86,18 @@ if ar_host.ok:
     println("arabic glyphs=" + str(len(ar.glyphs)) + " width=" + str(ar.width))
     check(len(ar.glyphs) >= 1 and ar.width > 0.0, "arabic shaped")
     text_host_close(ar_host)
+
+// Phase 28 glyph contrast curve (software twin of the
+// glyph shaders): 50% coverage under black fg lifts to
+// ~176 alpha (k=1.2), under white fg stays 128 (k=0, dark
+// theme unchanged), endpoints fixed.
+var ca_dark = text_contrast_alpha(128, color_rgb(0, 0, 0))
+var ca_light = text_contrast_alpha(128, color_rgb(255, 255, 255))
+check(ca_dark >= 168 and ca_dark <= 184, "contrast alpha dark fg lifted")
+check(ca_light >= 124 and ca_light <= 132, "contrast alpha light fg unchanged")
+check(text_contrast_alpha(0, color_rgb(0, 0, 0)) == 0, "contrast alpha zero fixed")
+check(text_contrast_alpha(255, color_rgb(0, 0, 0)) == 255, "contrast alpha full fixed")
+println("contrast alpha dark/light=" + str(ca_dark) + "/" + str(ca_light))
 
 text_host_close(host)
 check(not host.ok, "close releases host")

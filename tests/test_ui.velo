@@ -68,15 +68,303 @@ check(raster_pixel(px, 100, 69, 10) == color_pack(bg), "rounded corner cut")
 check(raster_count_not(px, color_pack(bg)) > 1000, "frame covers pixels")
 
 // facade: ui_begin reuses the ui_new width, frame_instances packs
-// the exact 10-float lane hosts present
+// the exact 22-float lane hosts present
 var u2 = ui_new(200.0)
 ui_begin(u2)
 ui_rect(u2, 50.0, 20.0, 6.0, color_rgb(255, 0, 128))
 var inst = frame_instances(u2.frame)
-check(len(inst) == 10, "one quad packs to 10 floats")
+check(len(inst) == 22, "one quad packs to 22 floats")
 check(inst[0] == 0.0 and inst[1] == 0.0 and inst[2] == 50.0 and inst[3] == 20.0, "instance rect exact")
 check(inst[4] == 1.0 and inst[5] == 0.0 and inst[7] == 1.0, "instance color normalized")
-check(inst[8] == 6.0 and inst[9] == 0.0, "instance radius + pad")
+check(inst[8] == 6.0 and inst[9] == 0.0, "instance radius + mode 0")
+check(inst[20] == 0.0 and inst[21] == 0.0, "instance clip empty by default")
+
+// paint modes: border, gradient, shadow pack and rasterize
+var f2 = frame_new()
+frame_quad_shadow(f2, 20.0, 10.0, 40.0, 20.0, 6.0, 8.0, color_rgba(0, 0, 0, 128))
+frame_quad_border(f2, 20.0, 10.0, 40.0, 20.0, 6.0, color_rgb(255, 255, 255), 2.0, color_rgb(255, 0, 0))
+frame_quad_gradient(f2, 70.0, 10.0, 20.0, 20.0, 0.0, color_rgb(0, 0, 0), color_rgb(255, 255, 255))
+var inst2 = frame_instances(f2)
+check(len(inst2) == 66, "three quads pack to 66 floats")
+check(inst2[9] == 3.0 and inst2[0] == 12.0 and inst2[2] == 56.0 and inst2[8] == 14.0 and inst2[15] == 8.0, "shadow expanded by blur, mode 3")
+check(inst2[22 + 9] == 1.0 and inst2[22 + 14] == 2.0 and inst2[22 + 10] == 1.0, "border mode + width + color2")
+check(inst2[44 + 9] == 2.0 and inst2[44 + 10] == 1.0, "gradient mode + bottom color")
+var px2 = rasterize(f2, 100, 50, bg)
+check(raster_pixel(px2, 100, 21, 20) == color_pack(color_rgb(255, 0, 0)), "raster border ring")
+check(raster_pixel(px2, 100, 40, 20) == color_pack(color_rgb(255, 255, 255)), "raster border interior fill")
+var grad_top = raster_pixel(px2, 100, 80, 11)
+var grad_bot = raster_pixel(px2, 100, 80, 28)
+check(((grad_top >> 16) & 255) < 40 and ((grad_bot >> 16) & 255) > 200, "raster gradient dark to light")
 check(u2.width == 200.0, "ui_begin keeps width")
+
+// clip: captured per quad at declaration, packed into the lane,
+// respected by the software rasterizer
+var f3 = frame_new()
+frame_clip(f3, 10.0, 10.0, 20.0, 20.0)
+frame_quad(f3, 10.0, 10.0, 40.0, 20.0, 0.0, color_rgb(0, 0, 255))
+frame_clip_clear(f3)
+frame_quad(f3, 60.0, 10.0, 20.0, 20.0, 0.0, color_rgb(0, 255, 0))
+var inst3 = frame_instances(f3)
+check(inst3[18] == 10.0 and inst3[19] == 10.0 and inst3[20] == 20.0 and inst3[21] == 20.0, "clip packed into instance")
+check(inst3[22 + 20] == 0.0 and inst3[22 + 21] == 0.0, "clip cleared for next quad")
+var px3 = rasterize(f3, 100, 50, bg)
+check(raster_pixel(px3, 100, 20, 20) == color_pack(color_rgb(0, 0, 255)), "raster clip inside coloured")
+check(raster_pixel(px3, 100, 40, 20) == color_pack(bg), "raster clip outside stays bg")
+check(raster_pixel(px3, 100, 70, 20) == color_pack(color_rgb(0, 255, 0)), "raster unclipped quad coloured")
+
+// radial + dashed modes pack and rasterize
+var f4 = frame_new()
+frame_quad_radial(f4, 10.0, 5.0, 40.0, 40.0, 0.0, color_rgb(255, 255, 255), color_rgb(0, 0, 0))
+frame_quad_dashed(f4, 60.0, 10.0, 36.0, 20.0, 0.0, color_rgb(255, 255, 255), 3.0, color_rgb(255, 0, 0))
+var inst4 = frame_instances(f4)
+check(inst4[9] == 4.0 and inst4[10] == 0.0, "radial mode + edge color")
+check(inst4[22 + 9] == 5.0 and inst4[22 + 14] == 3.0 and inst4[22 + 10] == 1.0, "dashed mode + width + color2")
+var px4 = rasterize(f4, 110, 50, bg)
+var rad_center = raster_pixel(px4, 110, 30, 25)
+var rad_corner = raster_pixel(px4, 110, 11, 6)
+check(((rad_center >> 16) & 255) > 200 and ((rad_corner >> 16) & 255) < 80, "raster radial light centre dark corner")
+check(raster_pixel(px4, 110, 61, 20) == color_pack(color_rgb(255, 0, 0)), "raster dashed ring on dash")
+check(raster_pixel(px4, 110, 78, 20) == color_pack(color_rgb(255, 255, 255)), "raster dashed interior fill")
+
+// liquid metal packs mode 6 with seed in params.x and
+// rasterizes as a non-flat flow (bright band vs dark trough)
+var f5 = frame_new()
+frame_quad_metal(f5, 10.0, 5.0, 80.0, 40.0, 8.0, color_rgb(184, 189, 199), color_rgb(255, 255, 255), 1.0)
+var inst5 = frame_instances(f5)
+check(inst5[9] == 6.0 and inst5[14] == 1.0 and inst5[10] == 1.0, "metal mode 6 + seed in params.x + tint")
+var px5 = rasterize(f5, 100, 50, bg)
+var metal_bright = (raster_pixel(px5, 100, 15, 25) >> 16) & 255
+var metal_trough = (raster_pixel(px5, 100, 35, 25) >> 16) & 255
+check(metal_bright > metal_trough + 60, "raster metal flow not flat")
+check(raster_pixel(px5, 100, 95, 25) == color_pack(bg), "raster metal outside stays bg")
+check(inst5[16] == 0.0, "non-lit params.z defaults 0")
+
+// lit card (mode 8): card 140,110 120x80 radius 12, warm light
+// at absolute (380, 150), intensity 1.6, elevation 10. Packs
+// the pad-expanded rect (pad 84), light offset (180, 0) in
+// params.x/y, elevation in params.z, clip radius preserved in
+// params.w, intensity encoded in color2 alpha (0.8).
+var f6 = frame_new()
+frame_clip_rounded(f6, 0.0, 0.0, 400.0, 300.0, 16.0)
+frame_quad_lit(f6, 140.0, 110.0, 120.0, 80.0, 12.0, color_rgb(89, 89, 89), color_rgb(255, 217, 153), 380.0, 150.0, 1.6, 10.0)
+var inst6 = frame_instances(f6)
+check(len(inst6) == 22, "lit card packs to 22 floats")
+check(inst6[0] == 56.0 and inst6[1] == 26.0 and inst6[2] == 288.0 and inst6[3] == 248.0, "lit rect expanded by pad")
+check(inst6[8] == 12.0 and inst6[9] == 8.0, "lit card radius + mode 8")
+check(inst6[14] == 180.0 and inst6[15] == 0.0 and inst6[16] == 10.0, "lit light offset + elevation in params")
+check(inst6[17] == 16.0, "lit clip radius preserved in params.w")
+check(inst6[13] > 0.79 and inst6[13] < 0.81, "lit intensity encoded in color2 alpha")
+var px6 = rasterize(f6, 400, 300, color_rgb(0, 0, 0))
+var lit_right = (raster_pixel(px6, 400, 258, 150) >> 16) & 255
+var lit_left = (raster_pixel(px6, 400, 142, 150) >> 16) & 255
+check(lit_right > lit_left + 80, "raster lit right rim brighter than left")
+var lit_glow1 = (raster_pixel(px6, 400, 200, 100) >> 16) & 255
+var lit_glow2 = (raster_pixel(px6, 400, 200, 80) >> 16) & 255
+var lit_glow3 = (raster_pixel(px6, 400, 200, 60) >> 16) & 255
+check(lit_glow1 > lit_glow2 and lit_glow2 > lit_glow3 and lit_glow3 > 8, "raster lit glow falls off")
+var px6w = rasterize(f6, 400, 300, color_rgb(255, 255, 255))
+var lit_shadow = (raster_pixel(px6w, 400, 132, 185) >> 16) & 255
+check(lit_shadow < 235, "raster lit shadow darkens opposite side")
+// intensity 0 rasterizes as a plain card
+var f7 = frame_new()
+frame_quad_lit(f7, 140.0, 110.0, 120.0, 80.0, 12.0, color_rgb(89, 89, 89), color_rgb(255, 217, 153), 380.0, 150.0, 0.0, 10.0)
+var px7 = rasterize(f7, 400, 300, color_rgb(0, 0, 0))
+check(raster_pixel(px7, 400, 200, 150) == color_pack(color_rgb(89, 89, 89)), "raster lit intensity 0 face plain")
+check(raster_pixel(px7, 400, 132, 185) == color_pack(color_rgb(0, 0, 0)), "raster lit intensity 0 no shadow")
+check(raster_pixel(px7, 400, 270, 150) == color_pack(color_rgb(0, 0, 0)), "raster lit intensity 0 no glow")
+
+// ordered segments: boundaries record quad count + caller glyph
+// count; empty/duplicate/backwards marks are ignored; clear
+// resets; capacity is reused next frame
+var fs = frame_new()
+check(frame_segment_count(fs) == 0, "no segments by default")
+frame_segment_mark(fs, 0)
+check(frame_segment_count(fs) == 0, "empty mark at 0,0 ignored")
+frame_quad(fs, 10.0, 10.0, 40.0, 20.0, 0.0, color_rgb(255, 0, 0))
+frame_segment_mark(fs, 3)
+check(frame_segment_count(fs) == 1, "first boundary recorded")
+check(frame_segment_quad_end(fs, 0) == 1 and frame_segment_glyph_end(fs, 0) == 3, "boundary ends exact")
+frame_segment_mark(fs, 3)
+check(frame_segment_count(fs) == 1, "duplicate mark ignored")
+frame_segment_mark(fs, 2)
+check(frame_segment_count(fs) == 1, "backwards glyph mark ignored")
+frame_quad(fs, 10.0, 10.0, 40.0, 20.0, 0.0, color_rgb(0, 0, 255))
+frame_segment_mark(fs, 3)
+check(frame_segment_count(fs) == 2, "quad-only advance recorded")
+check(frame_segment_quad_end(fs, 1) == 2 and frame_segment_glyph_end(fs, 1) == 3, "second boundary ends exact")
+check(frame_segment_quad_end(fs, 2) == 0 - 1 and frame_segment_glyph_end(fs, 0 - 1) == 0 - 1, "accessor out of range is -1")
+var seg_qends = frame_segment_quad_ends(fs)
+var seg_gends = frame_segment_glyph_ends(fs)
+check(seg_qends[0] == 1 and seg_qends[1] == 2 and seg_gends[0] == 3 and seg_gends[1] == 3, "borrowed boundary arrays")
+frame_clear(fs)
+check(frame_segment_count(fs) == 0, "frame_clear resets segments")
+frame_quad(fs, 0.0, 0.0, 10.0, 10.0, 0.0, color_rgb(0, 255, 0))
+frame_segment_mark(fs, 1)
+check(frame_segment_count(fs) == 1 and frame_segment_quad_end(fs, 0) == 1 and frame_segment_glyph_end(fs, 0) == 1, "boundary rewritten after clear")
+
+// segmented raster interleave: quad A, simulated glyph ink,
+// quad B over both. Segmented order ends blue; the historical
+// all-quads-then-text order would leave the ink on top.
+var fr = frame_new()
+frame_quad(fr, 10.0, 10.0, 40.0, 20.0, 0.0, color_rgb(255, 0, 0))
+frame_segment_mark(fr, 1)
+frame_quad(fr, 10.0, 10.0, 40.0, 20.0, 0.0, color_rgb(0, 0, 255))
+var px_seg = make_array(100 * 50, color_pack(bg))
+rasterize_quads_range(fr, px_seg, 100, 50, 0, frame_segment_quad_end(fr, 0))
+px_seg[15 * 100 + 15] = color_pack(color_rgb(0, 255, 0))
+rasterize_quads_range(fr, px_seg, 100, 50, frame_segment_quad_end(fr, 0), frame_quad_count(fr))
+rasterize_tris(fr, px_seg, 100, 50)
+check(raster_pixel(px_seg, 100, 15, 15) == color_pack(color_rgb(0, 0, 255)), "segmented raster: later quad covers earlier ink")
+check(raster_pixel(px_seg, 100, 0, 0) == color_pack(bg), "segmented raster: background untouched")
+var px_plain = rasterize(fr, 100, 50, bg)
+check(raster_pixel(px_plain, 100, 15, 15) == color_pack(color_rgb(0, 0, 255)), "rasterize unchanged with segments present")
+
+// analytic AA in the software rasterizer: fractional quad
+// edge x 10.75..30.75 white on black gives byte ~64 (cov
+// 0.25) at x=10, ~191 (cov 0.75) at x=30, and the row byte
+// sum is the rect width; integer edges stay exact (above).
+var faa = frame_new()
+frame_quad(faa, 10.75, 10.0, 20.0, 20.0, 0.0, color_rgb(255, 255, 255))
+var px_aa = rasterize(faa, 100, 50, color_rgb(0, 0, 0))
+var aa10 = (raster_pixel(px_aa, 100, 10, 20) >> 16) & 255
+var aa30 = (raster_pixel(px_aa, 100, 30, 20) >> 16) & 255
+var aa9 = (raster_pixel(px_aa, 100, 9, 20) >> 16) & 255
+check(aa10 > 55 and aa10 < 73, "raster fractional left edge cov 0.25")
+check(aa30 > 182 and aa30 < 200, "raster fractional right edge cov 0.75")
+check(aa9 == 0, "raster fringe reaches cov 0")
+var aa_sum = 0
+var aa_x = 5
+while aa_x < 36:
+    aa_sum = aa_sum + ((raster_pixel(px_aa, 100, aa_x, 20) >> 16) & 255)
+    aa_x = aa_x + 1
+check(aa_sum > 5020 and aa_sum < 5180, "raster row coverage sum = width")
+
+// triangle lane AA: fractional vertical edge cov 0.25 at
+// x=10, interior full, far outside background. frame_tri
+// packs the 13-float expanded vertex format.
+var ftri = frame_new()
+frame_tri(ftri, 10.75, 10.0, 10.75, 40.0, 50.0, 25.0, color_rgb(255, 255, 255))
+check(frame_tri_count(ftri) == 3, "frame_tri counts vertices")
+check(len(frame_tri_instances(ftri)) >= 39, "tri lane 13 floats per vertex")
+var px_tri = rasterize(ftri, 100, 50, color_rgb(0, 0, 0))
+var tri10 = (raster_pixel(px_tri, 100, 10, 25) >> 16) & 255
+var tri_in = (raster_pixel(px_tri, 100, 30, 25) >> 16) & 255
+var tri_out = (raster_pixel(px_tri, 100, 12, 8) >> 16) & 255
+check(tri10 > 55 and tri10 < 73, "raster tri fractional edge cov 0.25")
+check(tri_in == 255 and tri_out == 0, "raster tri inside full outside bg")
+
+// phase 20 modes 9-14 in the software rasterizer: cast
+// shadow occlusion, grain, dither, mesh, glow, fluted.
+var fcast = frame_new()
+frame_quad_cast_shadow(fcast, 140.0, 110.0, 120.0, 80.0, 12.0, color_rgba(0, 0, 0, 153), 380.0, 150.0, 80.0, 12.0)
+var px_cast = rasterize(fcast, 400, 300, color_rgb(255, 255, 255))
+var cast_near = (raster_pixel(px_cast, 400, 128, 150) >> 16) & 255
+var cast_far = (raster_pixel(px_cast, 400, 68, 150) >> 16) & 255
+var cast_light = (raster_pixel(px_cast, 400, 285, 150) >> 16) & 255
+var cast_in = (raster_pixel(px_cast, 400, 200, 150) >> 16) & 255
+check(cast_near < 160, "raster cast shadow dark at contact")
+check(cast_far > cast_near + 25, "raster cast shadow fades far")
+check(cast_light == 255 and cast_in == 255, "raster cast shadow masked/light side")
+
+var fgrain = frame_new()
+frame_quad_grain(fgrain, 10.0, 10.0, 100.0, 100.0, 0.0, color_rgb(128, 128, 128), color_rgb(128, 128, 128), 0.4, 1.0)
+var px_grain = rasterize(fgrain, 140, 140, color_rgb(0, 0, 0))
+var grain_min = 255
+var grain_max = 0
+var gx = 12
+while gx < 108:
+    var gv = (raster_pixel(px_grain, 140, gx, 60) >> 16) & 255
+    if gv < grain_min:
+        grain_min = gv
+    if gv > grain_max:
+        grain_max = gv
+    gx = gx + 1
+check(grain_max - grain_min > 60, "raster grain spread")
+
+var fdither = frame_new()
+frame_quad_dither(fdither, 10.0, 10.0, 100.0, 100.0, 0.0, color_rgb(0, 0, 0), color_rgb(255, 255, 255), 2.0, 0.0)
+var px_dither = rasterize(fdither, 140, 140, color_rgb(0, 0, 0))
+check(((raster_pixel(px_dither, 140, 60, 14) >> 16) & 255) < 30, "raster dither top dark")
+check(((raster_pixel(px_dither, 140, 60, 106) >> 16) & 255) > 225, "raster dither bottom light")
+
+var fmesh = frame_new()
+frame_quad_mesh(fmesh, 10.0, 10.0, 160.0, 120.0, 16.0, color_rgb(230, 51, 77), color_rgb(51, 102, 242), 1.0, 0.0)
+var px_mesh = rasterize(fmesh, 200, 160, color_rgb(0, 0, 0))
+var mesh_tl = (raster_pixel(px_mesh, 200, 30, 30) >> 16) & 255
+var mesh_br = (raster_pixel(px_mesh, 200, 150, 110) >> 16) & 255
+var mesh_diff = mesh_tl - mesh_br
+if mesh_diff < 0:
+    mesh_diff = 0 - mesh_diff
+check(mesh_diff > 40, "raster mesh corners differ")
+
+var fglow = frame_new()
+frame_quad_glow(fglow, 100.0, 50.0, 200.0, 200.0, 100.0, color_rgba(255, 179, 102, 255), color_rgb(255, 255, 255), 3.0, 1.0)
+var px_glow = rasterize(fglow, 400, 300, color_rgb(0, 0, 0))
+var glow_c = (raster_pixel(px_glow, 400, 200, 150) >> 16) & 255
+var glow_m = (raster_pixel(px_glow, 400, 250, 150) >> 16) & 255
+var glow_e = (raster_pixel(px_glow, 400, 292, 150) >> 16) & 255
+check(glow_c > 220 and glow_c > glow_m and glow_m > glow_e and glow_e < 80, "raster glow falloff")
+
+var ffluted = frame_new()
+frame_quad_fluted(ffluted, 10.0, 10.0, 160.0, 100.0, 12.0, color_rgb(38, 64, 140), color_rgb(26, 38, 89), 16.0, 1.0)
+var px_fluted = rasterize(ffluted, 200, 140, color_rgb(0, 0, 0))
+var fluted_min = 255
+var fluted_max = 0
+var fx = 14
+while fx < 166:
+    var fv = raster_pixel(px_fluted, 200, fx, 60) & 255
+    if fv < fluted_min:
+        fluted_min = fv
+    if fv > fluted_max:
+        fluted_max = fv
+    fx = fx + 1
+check(fluted_max - fluted_min > 30, "raster fluted rib spread")
+
+// Phase 28 light-theme border (software): white fill, 1px
+// black border alpha 26, fractional top edge y=10.25 over
+// backdrop 240. Border composites over fill (byte-space
+// premultiplied), so ring transition reads ~248, not the
+// old alpha-mix ~201 dark fringe; fractional edge ~231.
+var flb = frame_new()
+frame_quad_border(flb, 10.25, 10.25, 60.0, 24.0, 8.0, color_rgb(255, 255, 255), 1.0, color_rgba(0, 0, 0, 26))
+frame_quad_dashed(flb, 10.25, 40.25, 60.0, 24.0, 8.0, color_rgb(255, 255, 255), 1.0, color_rgba(0, 0, 0, 26))
+var px_lb = rasterize(flb, 100, 80, color_rgb(240, 240, 240))
+var lb_bg = (raster_pixel(px_lb, 100, 40, 9) >> 16) & 255
+var lb_edge = (raster_pixel(px_lb, 100, 40, 10) >> 16) & 255
+var lb_ring = (raster_pixel(px_lb, 100, 40, 11) >> 16) & 255
+var lb_in = (raster_pixel(px_lb, 100, 40, 12) >> 16) & 255
+check(lb_bg == 240, "software light border backdrop")
+check(lb_edge >= 228, "software light border fractional edge no fringe")
+check(lb_ring >= 240, "software light border ring transition >= 240")
+check(lb_in == 255 and lb_edge <= lb_ring and lb_ring <= lb_in, "software light border monotonic to fill")
+var lb_dash_edge = (raster_pixel(px_lb, 100, 40, 40) >> 16) & 255
+var lb_dash_ring = (raster_pixel(px_lb, 100, 40, 41) >> 16) & 255
+check(lb_dash_edge >= 228 and lb_dash_ring >= 240, "software light dashed border no fringe")
+println("software light border bg/edge/ring/in=" + str(lb_bg) + "/" + str(lb_edge) + "/" + str(lb_ring) + "/" + str(lb_in))
+
+// Phase 20A: cursor zone mapping (every edge/corner),
+// shape constants, glass fallback quad index for the wasm
+// VUI2 glass section.
+dfn host_ui_checks() -> Unit:
+    check(CURSOR_HAND == CURSOR_POINTER and CURSOR_TEXT == 2, "cursor hand/text ids")
+    check(CURSOR_RESIZE_NWSE == 8 and CURSOR_RESIZE_NESW == 9, "cursor diagonal ids")
+    check(window_cursor_for_zone(10) == CURSOR_RESIZE_H and window_cursor_for_zone(11) == CURSOR_RESIZE_H, "zone left/right resize-h")
+    check(window_cursor_for_zone(12) == CURSOR_RESIZE_V and window_cursor_for_zone(15) == CURSOR_RESIZE_V, "zone top/bottom resize-v")
+    check(window_cursor_for_zone(13) == CURSOR_RESIZE_NWSE and window_cursor_for_zone(17) == CURSOR_RESIZE_NWSE, "zone tl/br nwse")
+    check(window_cursor_for_zone(14) == CURSOR_RESIZE_NESW and window_cursor_for_zone(16) == CURSOR_RESIZE_NESW, "zone tr/bl nesw")
+    check(window_cursor_for_zone(2) == CURSOR_DEFAULT and window_cursor_for_zone(1) == CURSOR_DEFAULT and window_cursor_for_zone(0) == CURSOR_DEFAULT, "zone caption/client/outside arrow")
+    var fg = frame_new()
+    frame_quad(fg, 0.0, 0.0, 100.0, 100.0, 0.0, color_rgb(10, 10, 10))
+    frame_quad_glass(fg, 10.0, 10.0, 50.0, 40.0, 8.0, 12.0, color_rgba(255, 255, 255, 40))
+    frame_quad(fg, 0.0, 60.0, 100.0, 20.0, 0.0, color_rgb(20, 20, 20))
+    frame_quad_glass(fg, 20.0, 20.0, 30.0, 30.0, 6.0, 8.0, color_rgba(255, 255, 255, 30))
+    check(frame_glass_count(fg) == 2, "glass pane count")
+    check(frame_glass_quad_index(fg, 0) == 1, "glass pane 0 fallback quad index")
+    check(frame_glass_quad_index(fg, 1) == 3, "glass pane 1 fallback quad index")
+    check(frame_glass_quad_index(fg, 2) == 0 - 1, "glass pane index out of range")
+    check(fg.qmode[1] == 7 and fg.qmode[3] == 7, "glass fallback mode 7")
+    return
+
+host_ui_checks()
 
 println("velo-ui PASS " + str(passed) + " checks")

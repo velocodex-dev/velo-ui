@@ -1,0 +1,363 @@
+// Phase 10 window-host input depth proof (Linux/X11).
+//
+// Default mode, under Xvfb + lavapipe:
+//   xvfb-run -a vulkan-lavapipe velocodex run tests/test_input_host.velo
+// Two real windows present side by side; synthetic X key/focus
+// events (XSendEvent on the window's own connection) prove
+// named-key and chord decoding, modifier state, focus in/out,
+// cursor shapes, and own-selection clipboard roundtrip.
+//
+// Cross-process clipboard (ownership + SelectionRequest served
+// to another client) uses the same file in helper modes under
+// one Xvfb display:
+//   Xvfb :99 & DISPLAY=:99 vulkan-lavapipe velocodex run \
+//     tests/test_input_host.velo -- clip-set hello-clip &
+//   DISPLAY=:99 vulkan-lavapipe velocodex run \
+//     tests/test_input_host.velo -- clip-get hello-clip
+import "../src/ui"
+import "std:os"
+import "std:time" as time
+
+var passed = 0
+
+dfn check(cond: Bool, msg: Str) -> Unit:
+    if not cond:
+        panic("FAIL: " + msg)
+    passed = passed + 1
+    println("ok: " + msg)
+    return
+
+dfn contains(s: Str, sub: Str) -> Bool:
+    if len(sub) == 0:
+        return true
+    var i = 0
+    while i + len(sub) <= len(s):
+        if slice(s, i, i + len(sub)) == sub:
+            return true
+        i = i + 1
+    return false
+
+// Synthetic X events through libX11 directly: the host under
+// test decodes them exactly as server-delivered input.
+var xlib = @dlopen("libX11.so.6")
+
+dfn xsym(name: Str) -> Int:
+    var p = @dlsym(xlib, name)
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = @pbits(p)
+    return bits
+
+dfn send_key(win: Window, keysym: Int, state: Int, release: Bool) -> Unit:
+    var keycode = 0
+    [unlock-memory-partial]:
+        keycode = @call_ptr(@pfrombits(xsym("XKeysymToKeycode")), win.xw.display, keysym)
+    var event = @alloc(192)
+    [unlock-memory-partial]:
+        @memset(event, 0, 192)
+        var etype = 2
+        if release:
+            etype = 3
+        @store_u32(event, etype)
+        @store_u64(@pfrombits(@pbits(event) + 24), win.xw.display)
+        @store_u64(@pfrombits(@pbits(event) + 32), win.xw.window)
+        @store_u32(@pfrombits(@pbits(event) + 64), 10)
+        @store_u32(@pfrombits(@pbits(event) + 68), 10)
+        @store_u32(@pfrombits(@pbits(event) + 80), state)
+        @store_u32(@pfrombits(@pbits(event) + 84), keycode)
+        @call_ptr(@pfrombits(xsym("XSendEvent")), win.xw.display, win.xw.window, 1, 1, event)
+        @call_ptr(@pfrombits(xsym("XFlush")), win.xw.display)
+    return
+
+dfn send_focus(win: Window, gained: Bool) -> Unit:
+    var event = @alloc(192)
+    [unlock-memory-partial]:
+        @memset(event, 0, 192)
+        var etype = 10
+        if gained:
+            etype = 9
+        @store_u32(event, etype)
+        @store_u64(@pfrombits(@pbits(event) + 24), win.xw.display)
+        @store_u64(@pfrombits(@pbits(event) + 32), win.xw.window)
+        @call_ptr(@pfrombits(xsym("XSendEvent")), win.xw.display, win.xw.window, 1, 2097152, event)
+        @call_ptr(@pfrombits(xsym("XFlush")), win.xw.display)
+    return
+
+// Publish Xft.dpi in the RESOURCE_MANAGER root property, the
+// way a desktop session does, before any window opens.
+dfn set_xft_dpi(dpi_text: Str) -> Bool:
+    var display = 0
+    [unlock-memory-partial]:
+        display = @call_ptr(@pfrombits(xsym("XOpenDisplay")), 0)
+    if display == 0:
+        return false
+    var screen = 0
+    var root = 0
+    var atom = 0
+    [unlock-memory-partial]:
+        screen = @call_ptr(@pfrombits(xsym("XDefaultScreen")), display)
+        root = @call_ptr(@pfrombits(xsym("XRootWindow")), display, screen)
+    var name = "RESOURCE_MANAGER"
+    var name_buf = @alloc(len(name) + 1)
+    [unlock-memory-partial]:
+        @memset(name_buf, 0, len(name) + 1)
+    var ni = 0
+    while ni < len(name):
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(@pbits(name_buf) + ni), name[ni])
+        ni = ni + 1
+    var body = "Xft.dpi:\t" + dpi_text + "\n"
+    var body_buf = @alloc(len(body) + 1)
+    [unlock-memory-partial]:
+        @memset(body_buf, 0, len(body) + 1)
+    var bi = 0
+    while bi < len(body):
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(@pbits(body_buf) + bi), body[bi])
+        bi = bi + 1
+    var s_intern = xsym("XInternAtom")
+    var s_change = xsym("XChangeProperty")
+    var s_flush = xsym("XFlush")
+    [unlock-memory-partial]:
+        atom = @call_ptr(@pfrombits(s_intern), display, name_buf, 0)
+        // XA_STRING = 31, PropModeReplace = 0, format 8.
+        @call_ptr(@pfrombits(s_change), display, root, atom, 31, 8, 0, body_buf, len(body))
+        @call_ptr(@pfrombits(s_flush), display)
+    // Deliberately do not XCloseDisplay: the X server resets
+    // when its last client disconnects, wiping the
+    // RESOURCE_MANAGER property before the window under test
+    // opens (measured under Xvfb). A real desktop session
+    // holds the property the same way.
+    return true
+
+dfn send_button(win: Window, x: Int, y: Int, release: Bool) -> Unit:
+    var event = @alloc(192)
+    [unlock-memory-partial]:
+        @memset(event, 0, 192)
+        var etype = 4
+        if release:
+            etype = 5
+        @store_u32(event, etype)
+        @store_u64(@pfrombits(@pbits(event) + 24), win.xw.display)
+        @store_u64(@pfrombits(@pbits(event) + 32), win.xw.window)
+        @store_u32(@pfrombits(@pbits(event) + 64), x)
+        @store_u32(@pfrombits(@pbits(event) + 68), y)
+        @store_u32(@pfrombits(@pbits(event) + 84), 1)
+        @call_ptr(@pfrombits(xsym("XSendEvent")), win.xw.display, win.xw.window, 1, 4, event)
+        @call_ptr(@pfrombits(xsym("XFlush")), win.xw.display)
+    return
+
+dfn frame(win: Window) -> Unit:
+    // Synthetic events are asynchronous through the server;
+    // give them a beat to land before polling (a live loop
+    // polls every frame anyway).
+    sleep_ms(40)
+    if not window_frame(win):
+        panic("window closed unexpectedly")
+    return
+
+var mode = ""
+var mode_arg = ""
+var av = args()
+var ai = 0
+while ai < len(av):
+    var arg = av[ai]
+    if arg != "--":
+        if mode == "":
+            mode = arg
+        else:
+            mode_arg = arg
+    ai = ai + 1
+
+if mode == "dpi192":
+    // Device scale proof: Xft.dpi 192 -> scale 2, logical
+    // 320x200 over a physical 640x400 window/swapchain, and
+    // physical pointer coordinates converted to logical.
+    check(set_xft_dpi("192"), "publish Xft.dpi 192")
+    var dwin = window_open(320, 200, "dpi192")
+    if not dwin.ok:
+        panic(dwin.error)
+    println(f"dpi={window_dpi(dwin)} scale={window_scale_str(dwin)} scale_milli={window_scale_milli(dwin)} logical={dwin.width}x{dwin.height} physical={window_physical_width(dwin)}x{window_physical_height(dwin)}")
+    check(window_dpi(dwin) == 192, "dpi read from Xft.dpi")
+    check(window_scale(dwin) == 2.0, "scale 2 at dpi 192")
+    check(window_scale_milli(dwin) == 2000 and window_scale_str(dwin) == "2.000", "scale milli/str at dpi 192")
+    check(dwin.width == 320 and dwin.height == 200, "logical size kept")
+    check(window_physical_width(dwin) == 640 and window_physical_height(dwin) == 400, "physical size doubled")
+    frame(dwin)
+    window_quad(dwin, 10.0, 10.0, 100.0, 50.0, 8.0, color_rgb(40, 120, 200))
+    check(window_present(dwin), "present at scale 2")
+    send_button(dwin, 200, 100, false)
+    frame(dwin)
+    check(dwin.clicked and dwin.click_x == 100 and dwin.click_y == 50, "click physical->logical")
+    check(window_mouse_down(dwin), "button held at scale 2")
+    send_button(dwin, 240, 120, true)
+    frame(dwin)
+    check(window_released(dwin) and window_release_x(dwin) == 120 and window_release_y(dwin) == 60, "release physical->logical")
+    check(dwin.mouse_x == 120 and dwin.mouse_y == 60, "mouse physical->logical")
+    window_close(dwin)
+    println("velo-ui input host dpi192 PASS " + str(passed) + " checks")
+else:
+    if mode == "clip-set":
+        var swin = window_open(200, 120, "clip-set")
+        if not swin.ok:
+            panic(swin.error)
+        check(window_clipboard_set(swin, mode_arg), "clip-set takes ownership")
+        println("CLIP-SET ready text=" + mode_arg)
+        var sf = 0
+        while sf < 300 and window_frame(swin):
+            window_quad(swin, 10.0, 10.0, 80.0, 40.0, 6.0, color_rgb(40, 120, 200))
+            if not window_present(swin):
+                panic(swin.error)
+            time.sleep_ms(16)
+            sf = sf + 1
+        println("CLIP-SET done owned=" + str(swin.xw.clip_owned))
+        window_close(swin)
+        println("velo-ui input host clip-set PASS " + str(passed) + " checks")
+    else:
+        if mode == "clip-get":
+            var gwin = window_open(200, 120, "clip-get")
+            if not gwin.ok:
+                panic(gwin.error)
+            time.sleep_ms(150)
+            var got = window_clipboard_get(gwin)
+            println("CLIP-GET text=" + got)
+            check(got == mode_arg, "clip-get converts other process selection")
+            window_close(gwin)
+            println("velo-ui input host clip-get PASS " + str(passed) + " checks")
+        else:
+            // ---- two windows at once (multi-window proof) ----
+            var win = window_open(320, 200, "input host one")
+            if not win.ok:
+                panic(win.error)
+            var win2 = window_open(240, 160, "input host two")
+            if not win2.ok:
+                panic(win2.error)
+            check(win.xw.window != win2.xw.window, "two distinct X windows")
+            var f = 0
+            while f < 10:
+                frame(win)
+                window_background(win, color_rgb(200, 40, 40))
+                window_quad(win, 20.0, 20.0, 100.0, 60.0, 8.0, color_rgb(240, 240, 240))
+                if not window_present(win):
+                    panic(win.error)
+                frame(win2)
+                window_background(win2, color_rgb(40, 40, 200))
+                window_quad(win2, 20.0, 20.0, 100.0, 60.0, 8.0, color_rgb(20, 20, 20))
+                if not window_present(win2):
+                    panic(win2.error)
+                f = f + 1
+            check(win.presented == 10 and win2.presented == 10, "both windows present 10 frames")
+            sleep_ms(120)
+            var p1 = window_read_pixel(win, 300, 180)
+            var p2 = window_read_pixel(win2, 220, 140)
+            if p1 >= 0 and p2 >= 0:
+                check((p1 & 255) > 150 and ((p1 >> 16) & 255) < 100, "window one red bg")
+                check((p2 & 255) < 100 and ((p2 >> 16) & 255) > 150, "window two blue bg")
+
+            // ---- cursor shapes ----
+            check(window_cursor(win, CURSOR_POINTER), "cursor pointer")
+            check(window_cursor(win, CURSOR_POINTER), "cursor pointer cached")
+            check(window_cursor(win, CURSOR_TEXT), "cursor text")
+            check(window_cursor(win, CURSOR_RESIZE_H), "cursor resize-h")
+            check(window_cursor(win, CURSOR_DEFAULT), "cursor default")
+
+            // ---- named keys + chords ----
+            send_key(win, 65361, 0, false)
+            send_key(win, 65360, 0, false)
+            send_key(win, 65367, 0, false)
+            send_key(win, 65535, 0, false)
+            send_key(win, 65363, 1, false)
+            frame(win)
+            var named = window_named_keys(win)
+            println("named1=" + named)
+            check(contains(named, "left;"), "left decoded")
+            check(contains(named, "shift+right;"), "shift+right decoded")
+            check(contains(named, "home;"), "home decoded")
+            check(contains(named, "end;"), "end decoded")
+            check(contains(named, "delete;"), "delete decoded")
+            check(window_mod_shift(win), "shift modifier held")
+
+            send_key(win, 65289, 0, false)
+            send_key(win, 65289, 1, false)
+            send_key(win, 65293, 0, false)
+            send_key(win, 65307, 0, false)
+            frame(win)
+            named = window_named_keys(win)
+            println("named2=" + named)
+            check(contains(named, "tab;"), "tab decoded")
+            check(contains(named, "shift+tab;"), "shift+tab decoded")
+            check(contains(named, "enter;"), "enter decoded")
+            check(contains(named, "escape;"), "escape decoded as named key")
+            check(not win.closed, "escape does not close window")
+
+            send_key(win, 99, 4, false)
+            send_key(win, 118, 4, false)
+            frame(win)
+            named = window_named_keys(win)
+            println("named3=" + named + " keys=" + win.keys)
+            check(contains(named, "ctrl+c;"), "ctrl+c chord")
+            check(contains(named, "ctrl+v;"), "ctrl+v chord")
+            check(win.keys == "", "chords are not typed text")
+            check(window_mod_ctrl(win), "ctrl modifier held")
+            send_key(win, 65473, 8, false)
+            frame(win)
+            check(contains(window_named_keys(win), "alt+f4;"), "alt+f4 chord")
+            check(window_mod_alt(win), "alt modifier held")
+
+            // Modifier release clears held state.
+            send_key(win, 65507, 4, true)
+            send_key(win, 65513, 8, true)
+            frame(win)
+            check(not window_mod_ctrl(win), "ctrl released")
+            check(not window_mod_alt(win), "alt released")
+
+            // Typed text + backspace keep the phase 7 channels.
+            send_key(win, 97, 0, false)
+            send_key(win, 65, 1, false)
+            send_key(win, 65288, 0, false)
+            send_key(win, 65288, 4, false)
+            frame(win)
+            println("keys=" + win.keys + " backspace=" + str(win.backspace) + " named=" + window_named_keys(win))
+            check(win.keys == "aA", "typed text shift aware")
+            check(win.backspace == 1, "plain backspace counted")
+            check(contains(window_named_keys(win), "ctrl+backspace;"), "ctrl+backspace chord")
+
+            // ---- focus in/out ----
+            send_focus(win, false)
+            frame(win)
+            check(not window_focused(win), "focus out tracked")
+            send_focus(win, true)
+            frame(win)
+            check(window_focused(win), "focus in tracked")
+
+            // ---- input isolation between windows ----
+            send_key(win2, 65362, 0, false)
+            frame(win)
+            frame(win2)
+            check(window_named_keys(win) == "", "window one sees no window two key")
+            check(contains(window_named_keys(win2), "up;"), "window two sees its key")
+
+            // ---- own clipboard roundtrip ----
+            check(window_clipboard_set(win, "velo-clip-10"), "clipboard set owns selection")
+            check(window_clipboard_get(win) == "velo-clip-10", "clipboard get own text")
+            check(window_clipboard_set(win2, "from-window-two"), "window two takes clipboard")
+            // Window one must notice SelectionClear on its next poll.
+            var tries = 0
+            while tries < 20 and win.xw.clip_owned:
+                frame(win)
+                sleep_ms(10)
+                tries = tries + 1
+            check(not win.xw.clip_owned, "selection clear noticed after takeover")
+            // Known limitation, recorded in backend-gaps.md: the
+            // blocking get pumps only its own display connection,
+            // so a sibling window in the same process cannot answer
+            // the SelectionRequest while get waits. Cross-process
+            // conversion is proven by the clip-set/clip-get modes.
+            var converted = window_clipboard_get(win)
+            println("converted=" + converted)
+            check(converted == "", "sibling-window conversion blocked (documented)")
+
+            window_close(win2)
+            window_close(win)
+            check(win.closed and win2.closed, "both windows close")
+            println("velo-ui input host PASS " + str(passed) + " checks")

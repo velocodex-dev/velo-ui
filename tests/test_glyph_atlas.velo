@@ -96,10 +96,11 @@ println("small atlas runs=" + str(small_runs) + " instances=" + str(glyph_lane_c
 check(small_runs == 0, "working set larger than atlas fails closed")
 check(glyph_lane_count(small_lane) == 0, "failed frame lane cleared")
 
-// facade: glyph_lane_instances packs the exact 12-float lane,
+// facade: glyph_lane_instances packs the exact 16-float lane,
 // atlas_version is the present token
 var ginst = glyph_lane_instances(frame_lane)
-check(len(ginst) == glyph_lane_count(frame_lane) * 12, "glyph lane packs 12 floats each")
+check(len(ginst) == glyph_lane_count(frame_lane) * 16, "glyph lane packs 16 floats each")
+check(ginst[14] == 0.0 and ginst[15] == 0.0, "glyph clip empty by default")
 check(ginst[0] == frame_lane.x[0] and ginst[4] == frame_lane.u0[0], "glyph instance rect+uv exact")
 var v_before = atlas_version(gpu_atlas)
 check(v_before == gpu_atlas.generation * 1000000 + gpu_atlas.misses, "atlas_version formula")

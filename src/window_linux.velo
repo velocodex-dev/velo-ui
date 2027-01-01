@@ -19,6 +19,7 @@
 import "text_host.velo"
 import "pkg:velo-gpu/vulkan_swapchain"
 import "pkg:velo-gpu/vulkan_glyph"
+import "std:time" as xtime
 //
 
 struct XWindow:
@@ -52,9 +53,36 @@ struct XWindow:
     input_keys: Str
     input_backspace: Int
     input_closed: Bool
+    input_mouse_down: Bool
+    input_released: Bool
+    input_release_x: Int
+    input_release_y: Int
+    input_scroll: Int
+    input_resized: Bool
+    // Phase 10 input depth. Named/chord keys accumulate as
+    // "tab;ctrl+c;left;" for the frame; input_mods is the held
+    // modifier bitmask (1 shift, 2 ctrl, 4 alt, 8 super);
+    // clip_text/clip_owned are the CLIPBOARD selection we own;
+    // cursor_shape/cursor_id cache the X cursor font glyph.
+    input_named: Str
+    input_mods: Int
+    input_focus: Bool
+    clip_text: Str
+    clip_owned: Bool
+    cursor_shape: Int
+    cursor_id: Int
     scratch: Ptr
     fb: Ptr
     fb_cap: Int
+    // Device scale from Xft.dpi (96 = scale 1). width/height
+    // are PHYSICAL device pixels (the X window and swapchain
+    // size); logical_w/logical_h are the size the app asked
+    // for and lays out in. Input event coordinates stay
+    // physical here; velo-ui window.velo converts them to
+    // logical before the app sees them.
+    dpi_milli: Int
+    logical_w: Int
+    logical_h: Int
 
 dfn xw_null() -> Ptr:
     [unlock-memory-partial]:
@@ -73,11 +101,127 @@ dfn xw_sym(lib: Ptr, name: Str) -> Int:
         bits = @pbits(p)
     return bits
 
+// Resolve a libX11 symbol on demand from the stored handle, so
+// phase 10 entry points (selection, cursor, focus) need no new
+// symbol fields on XWindow.
+dfn _xw_lib_sym(w: XWindow, name: Str) -> Int:
+    if w.lib == 0:
+        return 0
+    var lib = xw_null()
+    [unlock-memory-partial]:
+        lib = @pfrombits(w.lib)
+    return xw_sym(lib, name)
+
+dfn _xw_cstr(s: Str) -> Ptr:
+    var buf = xw_zero(len(s) + 1)
+    var i = 0
+    while i < len(s):
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(@pbits(buf) + i), s[i])
+        i = i + 1
+    return buf
+
+dfn _xw_atom(w: XWindow, name: Str) -> Int:
+    if w.display == 0 or w.s_intern_atom == 0:
+        return 0
+    var atom = 0
+    [unlock-memory-partial]:
+        atom = @call_ptr(@pfrombits(w.s_intern_atom), w.display, _xw_cstr(name), 0)
+    return atom
+
+// Device scale: Xft.dpi / 96, clamped to 0.5..5 so a bogus
+// resource cannot request a absurd window. 1.0 when unknown.
+dfn x11_scale(w: XWindow) -> Float:
+    if w.dpi_milli <= 0:
+        return 1.0
+    return float(w.dpi_milli) / 96000.0
+
+dfn x11_dpi(w: XWindow) -> Int:
+    if w.dpi_milli <= 0:
+        return 96
+    return (w.dpi_milli + 500) / 1000
+
+// Logical points -> physical device pixels, rounded.
+dfn x11_physical(logical: Int, scale: Float) -> Int:
+    var v = int(float(logical) * scale + 0.5)
+    if v < 1:
+        return 1
+    return v
+
+// Physical device pixels -> logical points, rounded,
+// sign-aware for pointer positions outside the client area.
+dfn x11_logical(physical: Int, scale: Float) -> Int:
+    if scale <= 0.0:
+        return physical
+    if physical >= 0:
+        return int(float(physical) / scale + 0.5)
+    return 0 - int(float(0 - physical) / scale + 0.5)
+
+// Read Xft.dpi from the X resource database (the value
+// fontconfig/Xft desktops publish, e.g. "192" or "144.0").
+// Returns dpi * 1000, or 96000 when unset/unparseable.
+dfn _xw_xft_dpi_milli(w: XWindow) -> Int:
+    var s_get_default = _xw_lib_sym(w, "XGetDefault")
+    if s_get_default == 0 or w.display == 0:
+        return 96000
+    // Bind the C strings before the call: @alloc temporaries
+    // passed straight as FFI arguments can be reclaimed or
+    // aliased before the callee reads them (measured:
+    // XGetDefault returned NULL with inline _xw_cstr args
+    // while the same call with bound buffers reads the
+    // resource).
+    var prog_buf = _xw_cstr("Xft")
+    var opt_buf = _xw_cstr("dpi")
+    var value = 0
+    [unlock-memory-partial]:
+        value = @call_ptr(@pfrombits(s_get_default), w.display, prog_buf, opt_buf)
+    if value == 0:
+        return 96000
+    var whole = 0
+    var frac = 0
+    var frac_digits = 0
+    var seen_digit = false
+    var seen_dot = false
+    var i = 0
+    while i < 32:
+        var c = 0
+        [unlock-memory-partial]:
+            c = @load_u8(@pfrombits(value + i))
+        if c == 0:
+            i = 32
+        else:
+            if c >= 48 and c <= 57:
+                seen_digit = true
+                if seen_dot:
+                    if frac_digits < 3:
+                        frac = frac * 10 + (c - 48)
+                        frac_digits = frac_digits + 1
+                else:
+                    whole = whole * 10 + (c - 48)
+            else:
+                if c == 46 and not seen_dot:
+                    seen_dot = true
+                else:
+                    if seen_digit:
+                        i = 32
+            i = i + 1
+    if not seen_digit:
+        return 96000
+    while frac_digits < 3:
+        frac = frac * 10
+        frac_digits = frac_digits + 1
+    var milli = whole * 1000 + frac
+    if milli < 48000:
+        return 48000
+    if milli > 480000:
+        return 480000
+    return milli
+
 dfn x11_empty(width: Int, height: Int) -> XWindow:
-    return XWindow(0, 0, 0, 0, width, height, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, "", 0, false, xw_zero(256), xw_null(), 0)
+    return XWindow(0, 0, 0, 0, width, height, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, "", 0, false, false, false, 0, 0, 0, false, "", 0, false, "", false, -1, 0, xw_zero(256), xw_null(), 0, 96000, width, height)
 
 dfn x11_open(width: Int, height: Int, title: Str) -> XWindow:
-    var w = XWindow(0, 0, 0, 0, width, height, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, "", 0, false, xw_zero(256), xw_null(), 0)
+    var w = XWindow(0, 0, 0, 0, width, height, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, "", 0, false, false, false, 0, 0, 0, false, "", 0, false, "", false, -1, 0, xw_zero(256), xw_null(), 0, 96000, width, height)
     var lib = @dlopen("libX11.so.6")
     [unlock-memory-partial]:
         w.lib = @pbits(lib)
@@ -110,6 +254,13 @@ dfn x11_open(width: Int, height: Int, title: Str) -> XWindow:
     w.s_set_protocols = xw_sym(lib, "XSetWMProtocols")
     if s_open == 0 or s_create == 0:
         return w
+    // XrmInitialize before XOpenDisplay, as the Xrm contract
+    // requires before resource-database lookups such as
+    // XGetDefault("Xft", "dpi") below.
+    var s_xrm_init = xw_sym(lib, "XrmInitialize")
+    if s_xrm_init != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(s_xrm_init))
     var rc = 0
     [unlock-memory-partial]:
         rc = @call_ptr(@pfrombits(s_open), 0)
@@ -128,8 +279,18 @@ dfn x11_open(width: Int, height: Int, title: Str) -> XWindow:
         white = @call_ptr(@pfrombits(s_white), w.display, screen)
         w.visual = @call_ptr(@pfrombits(s_visual), w.display, screen)
         w.depth = @call_ptr(@pfrombits(s_depth), w.display, screen)
+    // width/height are logical points; the X window (and the
+    // Vulkan swapchain velo-ui creates on it) is physical
+    // device pixels at the Xft.dpi scale, so a 640x620 app at
+    // Xft.dpi 192 gets a 1280x1240 window rendered natively,
+    // not a 640x620 bitmap upscaled by the compositor.
+    w.dpi_milli = _xw_xft_dpi_milli(w)
+    w.logical_w = width
+    w.logical_h = height
+    w.width = x11_physical(width, x11_scale(w))
+    w.height = x11_physical(height, x11_scale(w))
     [unlock-memory-partial]:
-        w.window = @call_ptr(@pfrombits(s_create), w.display, root, 0, 0, width, height, 1, black, white)
+        w.window = @call_ptr(@pfrombits(s_create), w.display, root, 0, 0, w.width, w.height, 1, black, white)
     if w.window == 0:
         w.display = 0
         return w
@@ -141,9 +302,10 @@ dfn x11_open(width: Int, height: Int, title: Str) -> XWindow:
         i = i + 1
     [unlock-memory-partial]:
         @call_ptr(@pfrombits(s_name), w.display, w.window, title_buf)
-        // ExposureMask | ButtonPressMask | KeyPressMask |
-        // StructureNotifyMask | PointerMotionMask
-        @call_ptr(@pfrombits(s_select), w.display, w.window, 32768 + 4 + 1 + 131072 + 64)
+        // ExposureMask | ButtonPressMask | ButtonReleaseMask |
+        // KeyPressMask | KeyReleaseMask | StructureNotifyMask |
+        // PointerMotionMask | FocusChangeMask | PropertyChangeMask
+        @call_ptr(@pfrombits(s_select), w.display, w.window, 32768 + 4 + 8 + 1 + 2 + 131072 + 64 + 2097152 + 4194304)
         w.gc = @call_ptr(@pfrombits(s_gc), w.display, w.window, 0, 0)
         @call_ptr(@pfrombits(s_map), w.display, w.window)
         @call_ptr(@pfrombits(w.s_flush), w.display)
@@ -162,6 +324,17 @@ dfn x11_open(width: Int, height: Int, title: Str) -> XWindow:
             [unlock-memory-partial]:
                 @store_u64(protocols, w.wm_delete)
                 @call_ptr(@pfrombits(w.s_set_protocols), w.display, w.window, protocols, 1)
+    // Take keyboard focus on open (and on click, in the event
+    // handler): under a bare X server with no window manager
+    // nothing else ever grants it, and key input would go
+    // nowhere. A WM can still move focus away; FocusIn/Out
+    // events track that in input_focus.
+    var s_focus = _xw_lib_sym(w, "XSetInputFocus")
+    if s_focus != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(s_focus), w.display, w.window, 2, 0)
+            @call_ptr(@pfrombits(w.s_flush), w.display)
+        w.input_focus = true
     return w
 
 // Present packed RGBA pixels (r | g<<8 | b<<16 | a<<24) with one
@@ -244,11 +417,294 @@ dfn x11_poll(w: XWindow) -> Int:
         return 0 - 2
     return 0 - 1
 
+// ---- phase 10: named keys, modifiers, focus, clipboard ----
+
+// Modifier bitmask from an X event state field (offset 80 in
+// key/button/motion events): ShiftMask 1, ControlMask 4,
+// Mod1Mask (alt) 8, Mod4Mask (super) 64, packed as
+// 1 shift | 2 ctrl | 4 alt | 8 super.
+dfn _xw_mods_of(event: Ptr) -> Int:
+    var state = 0
+    [unlock-memory-partial]:
+        state = @load_u32(@pfrombits(@pbits(event) + 80))
+    var mods = 0
+    if (state & 1) != 0:
+        mods = mods | 1
+    if (state & 4) != 0:
+        mods = mods | 2
+    if (state & 8) != 0:
+        mods = mods | 4
+    if (state & 64) != 0:
+        mods = mods | 8
+    return mods
+
+dfn _xw_is_modifier(keysym: Int) -> Bool:
+    // Shift_L/R, Control_L/R, Caps_Lock, Alt_L/R, Super_L/R.
+    if keysym == 65505 or keysym == 65506:
+        return true
+    if keysym == 65507 or keysym == 65508:
+        return true
+    if keysym == 65509:
+        return true
+    if keysym == 65513 or keysym == 65514:
+        return true
+    if keysym == 65515 or keysym == 65516:
+        return true
+    return false
+
+// Base name for a non-printable keysym, "" when it is not one
+// of the named keys the framework routes. ISO_Left_Tab (65056,
+// shift+tab on most layouts) names as tab; the shift modifier
+// in the chord prefix carries the direction.
+dfn _xw_named_base(keysym: Int) -> Str:
+    if keysym == 65361:
+        return "left"
+    if keysym == 65363:
+        return "right"
+    if keysym == 65362:
+        return "up"
+    if keysym == 65364:
+        return "down"
+    if keysym == 65360:
+        return "home"
+    if keysym == 65367:
+        return "end"
+    if keysym == 65365:
+        return "page-up"
+    if keysym == 65366:
+        return "page-down"
+    if keysym == 65535:
+        return "delete"
+    if keysym == 65379:
+        return "insert"
+    if keysym == 65289 or keysym == 65056:
+        return "tab"
+    if keysym == 65293 or keysym == 65421:
+        return "enter"
+    if keysym == 65307:
+        return "escape"
+    if keysym == 65288:
+        return "backspace"
+    if keysym >= 65470 and keysym <= 65481:
+        return "f" + str(keysym - 65469)
+    return ""
+
+// Canonical chord name: ctrl+alt+shift+super+base, modifiers
+// in that fixed order so registries can compare strings.
+dfn _xw_chord(mods: Int, base: Str) -> Str:
+    var out = ""
+    if (mods & 2) != 0:
+        out = out + "ctrl+"
+    if (mods & 4) != 0:
+        out = out + "alt+"
+    if (mods & 1) != 0:
+        out = out + "shift+"
+    if (mods & 8) != 0:
+        out = out + "super+"
+    return out + base
+
+// Answer a SelectionRequest for the CLIPBOARD selection we
+// own: TARGETS lists what we serve, UTF8_STRING / XA_STRING /
+// text/plain serve clip_text, anything else is refused
+// (property None in the notify). XSelectionRequestEvent:
+// owner 32, requestor 40, selection 48, target 56,
+// property 64, time 72. XSelectionEvent reply: requestor 32,
+// selection 40, target 48, property 56, time 64.
+dfn _xw_selection_request(w: XWindow, event: Ptr) -> Unit:
+    var requestor = 0
+    var selection = 0
+    var target = 0
+    var property = 0
+    var ev_time = 0
+    [unlock-memory-partial]:
+        requestor = @load_u64(@pfrombits(@pbits(event) + 40))
+        selection = @load_u64(@pfrombits(@pbits(event) + 48))
+        target = @load_u64(@pfrombits(@pbits(event) + 56))
+        property = @load_u64(@pfrombits(@pbits(event) + 64))
+        ev_time = @load_u64(@pfrombits(@pbits(event) + 72))
+    var reply_property = 0
+    var s_change = _xw_lib_sym(w, "XChangeProperty")
+    if w.clip_owned and property != 0 and s_change != 0:
+        if target == _xw_atom(w, "TARGETS"):
+            var data = xw_zero(32)
+            [unlock-memory-partial]:
+                @store_u64(data, _xw_atom(w, "TARGETS"))
+                @store_u64(@pfrombits(@pbits(data) + 8), _xw_atom(w, "UTF8_STRING"))
+                @store_u64(@pfrombits(@pbits(data) + 16), 31)
+                @call_ptr(@pfrombits(s_change), w.display, requestor, property, 4, 32, 0, data, 3)
+            reply_property = property
+        else:
+            var serve = false
+            if target == _xw_atom(w, "UTF8_STRING"):
+                serve = true
+            if target == 31:
+                serve = true
+            if target == _xw_atom(w, "text/plain;charset=utf-8"):
+                serve = true
+            if serve:
+                [unlock-memory-partial]:
+                    @call_ptr(@pfrombits(s_change), w.display, requestor, property, target, 8, 0, _xw_cstr(w.clip_text), len(w.clip_text))
+                reply_property = property
+    var s_send = _xw_lib_sym(w, "XSendEvent")
+    if s_send != 0:
+        var reply = xw_zero(192)
+        [unlock-memory-partial]:
+            @store_u32(reply, 31)
+            @store_u64(@pfrombits(@pbits(reply) + 24), w.display)
+            @store_u64(@pfrombits(@pbits(reply) + 32), requestor)
+            @store_u64(@pfrombits(@pbits(reply) + 40), selection)
+            @store_u64(@pfrombits(@pbits(reply) + 48), target)
+            @store_u64(@pfrombits(@pbits(reply) + 56), reply_property)
+            @store_u64(@pfrombits(@pbits(reply) + 64), ev_time)
+            @call_ptr(@pfrombits(s_send), w.display, requestor, 0, 0, reply)
+            @call_ptr(@pfrombits(w.s_flush), w.display)
+    return
+
+// Handle one X event into the input fields. Shared by the
+// per-frame drain and the clipboard-get wait loop, so events
+// arriving while a paste conversion is in flight (selection
+// requests for text we own, keys, focus) are not lost.
+dfn _xw_handle_event(w: XWindow, event: Ptr) -> Unit:
+    var etype = 0
+    [unlock-memory-partial]:
+        etype = @load_u32(event)
+    if etype == 4 or etype == 5 or etype == 6:
+        var ex = 0
+        var ey = 0
+        [unlock-memory-partial]:
+            ex = @load_u32(@pfrombits(@pbits(event) + 64))
+            ey = @load_u32(@pfrombits(@pbits(event) + 68))
+        w.input_mouse_x = ex
+        w.input_mouse_y = ey
+        w.input_mods = _xw_mods_of(event)
+        if etype == 4 or etype == 5:
+            var button = 0
+            [unlock-memory-partial]:
+                button = @load_u32(@pfrombits(@pbits(event) + 84))
+            if etype == 4 and button == 1:
+                w.input_clicked = true
+                w.input_click_x = ex
+                w.input_click_y = ey
+                w.input_mouse_down = true
+                // Click-to-focus, like every desktop toolkit.
+                var s_focus = _xw_lib_sym(w, "XSetInputFocus")
+                if s_focus != 0:
+                    [unlock-memory-partial]:
+                        @call_ptr(@pfrombits(s_focus), w.display, w.window, 2, 0)
+                    w.input_focus = true
+            if etype == 5 and button == 1:
+                w.input_released = true
+                w.input_release_x = ex
+                w.input_release_y = ey
+                w.input_mouse_down = false
+            if etype == 4 and button == 4:
+                w.input_scroll = w.input_scroll - 1
+            if etype == 4 and button == 5:
+                w.input_scroll = w.input_scroll + 1
+    if etype == 22:
+        // ConfigureNotify: width/height at offsets 56/60.
+        var cw = 0
+        var ch = 0
+        [unlock-memory-partial]:
+            cw = @load_u32(@pfrombits(@pbits(event) + 56))
+            ch = @load_u32(@pfrombits(@pbits(event) + 60))
+        if cw > 0 and ch > 0:
+            if cw != w.width or ch != w.height:
+                // ConfigureNotify reports physical pixels;
+                // logical size follows at the current scale.
+                w.width = cw
+                w.height = ch
+                w.logical_w = x11_logical(cw, x11_scale(w))
+                w.logical_h = x11_logical(ch, x11_scale(w))
+                w.input_resized = true
+    if etype == 9:
+        w.input_focus = true
+    if etype == 10:
+        w.input_focus = false
+        w.input_mods = 0
+    if etype == 29:
+        // SelectionClear: another client took CLIPBOARD.
+        w.clip_owned = false
+    if etype == 30:
+        _xw_selection_request(w, event)
+    if etype == 2 or etype == 3:
+        var buf = xw_null()
+        var keysym_p = xw_null()
+        [unlock-memory-partial]:
+            buf = @pfrombits(@pbits(w.scratch) + 192)
+            keysym_p = @pfrombits(@pbits(w.scratch) + 224)
+            @memset(buf, 0, 40)
+        var n = 0
+        if w.s_lookup_string != 0:
+            [unlock-memory-partial]:
+                n = @call_ptr(@pfrombits(w.s_lookup_string), event, buf, 31, keysym_p, 0)
+        var keysym = 0
+        [unlock-memory-partial]:
+            keysym = @load_u64(keysym_p)
+        var mods = _xw_mods_of(event)
+        if etype == 3:
+            // KeyRelease: the state field still carries the
+            // released modifier; clear its bit by keysym.
+            if keysym == 65505 or keysym == 65506:
+                mods = mods & (0 - 2)
+            if keysym == 65507 or keysym == 65508:
+                mods = mods & (0 - 3)
+            if keysym == 65513 or keysym == 65514:
+                mods = mods & (0 - 5)
+            if keysym == 65515 or keysym == 65516:
+                mods = mods & (0 - 9)
+            w.input_mods = mods
+            return
+        w.input_mods = mods
+        if _xw_is_modifier(keysym):
+            return
+        var base = _xw_named_base(keysym)
+        if base == "backspace" and (mods & 6) == 0:
+            // Plain/shift backspace keeps the phase 7 count
+            // channel; ctrl/alt+backspace is a chord.
+            w.input_backspace = w.input_backspace + 1
+            return
+        if base != "":
+            w.input_named = w.input_named + _xw_chord(mods, base) + ";"
+            return
+        if (mods & 14) != 0:
+            // Ctrl/alt/super + printable: a chord, never text
+            // (XLookupString yields a control code here).
+            var code = keysym
+            if code >= 65 and code <= 90:
+                code = code + 32
+            if code >= 33 and code <= 126:
+                w.input_named = w.input_named + _xw_chord(mods, str_from_bytes([code])) + ";"
+            return
+        var ki = 0
+        while ki < n and ki < 31:
+            var tcode = 0
+            [unlock-memory-partial]:
+                tcode = @load_u8(@pfrombits(@pbits(buf) + ki))
+            if tcode >= 32 and tcode < 127:
+                w.input_keys = w.input_keys + str_from_bytes([tcode])
+            ki = ki + 1
+    if etype == 33:
+        var data0 = 0
+        [unlock-memory-partial]:
+            data0 = @load_u64(@pfrombits(@pbits(event) + 56))
+        if w.wm_delete == 0 or data0 == w.wm_delete:
+            w.input_closed = true
+    return
+
 // Drain every pending event into the input fields, the X11
 // counterpart of d3d12_poll_input: mouse position, one click
-// (button 1), typed text via XLookupString (shift/layout aware),
-// backspace count, Escape or the window close button sets
-// input_closed. Call x11_input_clear after consuming each frame.
+// (button 1 press), button release, held state, wheel scroll
+// (buttons 4/5, signed lines, positive = down), resize via
+// ConfigureNotify updating width/height, typed text via
+// XLookupString (shift/layout aware), backspace count, named
+// and chord keys in input_named ("tab;ctrl+c;left;"), held
+// modifiers in input_mods, focus in input_focus, clipboard
+// ownership requests answered inline. Escape is a named key
+// since phase 10, not a close request; the window close
+// button (WM_DELETE_WINDOW) sets input_closed. Call
+// x11_input_clear after consuming each frame; held state
+// (mouse, modifiers, focus, clipboard) survives the clear.
 dfn x11_poll_input(w: XWindow) -> Unit:
     if w.display == 0:
         w.input_closed = true
@@ -265,62 +721,182 @@ dfn x11_poll_input(w: XWindow) -> Unit:
         [unlock-memory-partial]:
             @memset(event, 0, 192)
             @call_ptr(@pfrombits(w.s_next_event), w.display, event)
-        var etype = 0
-        [unlock-memory-partial]:
-            etype = @load_u32(event)
-        if etype == 4 or etype == 6:
-            var ex = 0
-            var ey = 0
-            [unlock-memory-partial]:
-                ex = @load_u32(@pfrombits(@pbits(event) + 64))
-                ey = @load_u32(@pfrombits(@pbits(event) + 68))
-            w.input_mouse_x = ex
-            w.input_mouse_y = ey
-            if etype == 4:
-                var button = 0
-                [unlock-memory-partial]:
-                    button = @load_u32(@pfrombits(@pbits(event) + 84))
-                if button == 1:
-                    w.input_clicked = true
-                    w.input_click_x = ex
-                    w.input_click_y = ey
-        if etype == 2:
-            var buf = xw_null()
-            var keysym_p = xw_null()
-            [unlock-memory-partial]:
-                buf = @pfrombits(@pbits(w.scratch) + 192)
-                keysym_p = @pfrombits(@pbits(w.scratch) + 224)
-                @memset(buf, 0, 40)
-            var n = 0
-            if w.s_lookup_string != 0:
-                [unlock-memory-partial]:
-                    n = @call_ptr(@pfrombits(w.s_lookup_string), event, buf, 31, keysym_p, 0)
-            var keysym = 0
-            [unlock-memory-partial]:
-                keysym = @load_u64(keysym_p)
-            if keysym == 65288:
-                w.input_backspace = w.input_backspace + 1
-            if keysym == 65307:
-                w.input_closed = true
-            var ki = 0
-            while ki < n and ki < 31:
-                var code = 0
-                [unlock-memory-partial]:
-                    code = @load_u8(@pfrombits(@pbits(buf) + ki))
-                if code >= 32 and code < 127:
-                    w.input_keys = w.input_keys + str_from_bytes([code])
-                ki = ki + 1
-        if etype == 33:
-            var data0 = 0
-            [unlock-memory-partial]:
-                data0 = @load_u64(@pfrombits(@pbits(event) + 56))
-            if w.wm_delete == 0 or data0 == w.wm_delete:
-                w.input_closed = true
+        _xw_handle_event(w, event)
+    return
 
 dfn x11_input_clear(w: XWindow) -> Unit:
     w.input_clicked = false
+    w.input_released = false
+    w.input_scroll = 0
+    w.input_resized = false
     w.input_keys = ""
     w.input_backspace = 0
+    w.input_named = ""
+
+// ---- clipboard (CLIPBOARD selection) ----
+
+// Take CLIPBOARD ownership and serve `text` to other clients
+// from the event handler. False when the server refuses
+// ownership (verified via XGetSelectionOwner).
+dfn x11_clipboard_set(w: XWindow, text: Str) -> Bool:
+    if w.display == 0:
+        return false
+    var s_set = _xw_lib_sym(w, "XSetSelectionOwner")
+    var s_get = _xw_lib_sym(w, "XGetSelectionOwner")
+    if s_set == 0 or s_get == 0:
+        return false
+    var clipboard = _xw_atom(w, "CLIPBOARD")
+    w.clip_text = text
+    w.clip_owned = true
+    var owner = 0
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(s_set), w.display, clipboard, w.window, 0)
+        @call_ptr(@pfrombits(w.s_flush), w.display)
+        owner = @call_ptr(@pfrombits(s_get), w.display, clipboard)
+    if owner != w.window:
+        w.clip_owned = false
+        return false
+    return true
+
+// Read CLIPBOARD text. Our own text returns immediately;
+// another owner's is converted (UTF8_STRING, XA_STRING
+// fallback) with a bounded wait that keeps handling other
+// events. "" when nobody owns it or conversion is refused.
+dfn x11_clipboard_get(w: XWindow) -> Str:
+    if w.display == 0:
+        return ""
+    if w.clip_owned:
+        return w.clip_text
+    var s_owner = _xw_lib_sym(w, "XGetSelectionOwner")
+    var s_convert = _xw_lib_sym(w, "XConvertSelection")
+    var s_prop = _xw_lib_sym(w, "XGetWindowProperty")
+    if s_owner == 0 or s_convert == 0 or s_prop == 0:
+        return ""
+    var clipboard = _xw_atom(w, "CLIPBOARD")
+    var owner = 0
+    [unlock-memory-partial]:
+        owner = @call_ptr(@pfrombits(s_owner), w.display, clipboard)
+    if owner == 0:
+        return ""
+    var prop_atom = _xw_atom(w, "VELO_CLIPBOARD")
+    var targets = [_xw_atom(w, "UTF8_STRING"), 31]
+    var ti = 0
+    while ti < len(targets):
+        var target = targets[ti]
+        ti = ti + 1
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(s_convert), w.display, clipboard, target, prop_atom, w.window, 0)
+            @call_ptr(@pfrombits(w.s_flush), w.display)
+        var deadline = xtime.now_ms() + 500
+        var answered = false
+        var refused = false
+        while not answered and xtime.now_ms() < deadline:
+            var pending = 0
+            [unlock-memory-partial]:
+                pending = @call_ptr(@pfrombits(w.s_pending), w.display)
+            if pending <= 0:
+                xtime.sleep_ms(2)
+            else:
+                var event = xw_zero(256)
+                [unlock-memory-partial]:
+                    @call_ptr(@pfrombits(w.s_next_event), w.display, event)
+                var etype = 0
+                [unlock-memory-partial]:
+                    etype = @load_u32(event)
+                if etype == 31:
+                    var got_prop = 0
+                    [unlock-memory-partial]:
+                        got_prop = @load_u64(@pfrombits(@pbits(event) + 56))
+                    answered = true
+                    if got_prop == 0:
+                        refused = true
+                else:
+                    _xw_handle_event(w, event)
+        if answered and not refused:
+            var actual_type = xw_zero(8)
+            var actual_format = xw_zero(8)
+            var nitems = xw_zero(8)
+            var bytes_after = xw_zero(8)
+            var prop_data = xw_zero(8)
+            var status = 0
+            [unlock-memory-partial]:
+                status = @call_ptr(@pfrombits(s_prop), w.display, w.window, prop_atom, 0, 262144, 1, 0, actual_type, actual_format, nitems, bytes_after, prop_data)
+            if status == 0:
+                var count = 0
+                var data_ptr = 0
+                [unlock-memory-partial]:
+                    count = @load_u64(nitems)
+                    data_ptr = @load_u64(prop_data)
+                if data_ptr != 0 and count > 0:
+                    var bytes = make_array(0, 0)
+                    var bi = 0
+                    while bi < count:
+                        var byte_v = 0
+                        [unlock-memory-partial]:
+                            byte_v = @load_u8(@pfrombits(data_ptr + bi))
+                        push(bytes, byte_v)
+                        bi = bi + 1
+                    var s_free = _xw_lib_sym(w, "XFree")
+                    if s_free != 0:
+                        [unlock-memory-partial]:
+                            @call_ptr(@pfrombits(s_free), data_ptr)
+                    return str_from_bytes(bytes)
+    return ""
+
+// ---- cursor shapes (X cursor font) ----
+
+// Shape ids shared with window.velo CURSOR_*: 0 default
+// (left_ptr 68), 1 pointer (hand2 60), 2 text (xterm 152),
+// 3 resize-h (sb_h_double_arrow 108), 4 resize-v
+// (sb_v_double_arrow 116), 5 move (fleur 52), 6 wait
+// (watch 150), 7 crosshair (34), 8 resize-nwse (sizing
+// 120), 9 resize-nesw (exchange 50; the X cursor font has
+// no exact NE-SW double arrow, documented approximation).
+// Cached: re-setting the same shape is free, so callers may
+// set it every frame.
+dfn x11_cursor(w: XWindow, shape: Int) -> Bool:
+    if w.display == 0:
+        return false
+    if shape == w.cursor_shape and w.cursor_id != 0:
+        return true
+    var glyph = 68
+    if shape == 1:
+        glyph = 60
+    if shape == 2:
+        glyph = 152
+    if shape == 3:
+        glyph = 108
+    if shape == 4:
+        glyph = 116
+    if shape == 5:
+        glyph = 52
+    if shape == 6:
+        glyph = 150
+    if shape == 7:
+        glyph = 34
+    if shape == 8:
+        glyph = 120
+    if shape == 9:
+        glyph = 50
+    var s_create = _xw_lib_sym(w, "XCreateFontCursor")
+    var s_define = _xw_lib_sym(w, "XDefineCursor")
+    var s_free_cursor = _xw_lib_sym(w, "XFreeCursor")
+    if s_create == 0 or s_define == 0:
+        return false
+    var cursor = 0
+    [unlock-memory-partial]:
+        cursor = @call_ptr(@pfrombits(s_create), w.display, glyph)
+    if cursor == 0:
+        return false
+    [unlock-memory-partial]:
+        @call_ptr(@pfrombits(s_define), w.display, w.window, cursor)
+        @call_ptr(@pfrombits(w.s_flush), w.display)
+    if w.cursor_id != 0 and s_free_cursor != 0:
+        [unlock-memory-partial]:
+            @call_ptr(@pfrombits(s_free_cursor), w.display, w.cursor_id)
+    w.cursor_id = cursor
+    w.cursor_shape = shape
+    return true
 
 dfn x11_close(w: XWindow) -> Unit:
     if w.display == 0:

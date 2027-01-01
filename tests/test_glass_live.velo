@@ -1,0 +1,273 @@
+// Phase 33 true backdrop-blur glass on the live swapchain:
+// pixel proof under Xvfb + lavapipe (Vulkan present; the D3D12
+// present mirrors the same architecture and is proven by
+// velocodex-dev's Windows re-run).
+//   xvfb-run -a vulkan-lavapipe velocodex run tests/test_glass_live.velo
+// Scene: sharp black/white stripes + backdrop text, a frosted
+// pane over them, foreground text over the pane, a second
+// nested pane, then a segment dialog over text. Checks:
+// glass_active with zero fallbacks, stripe contrast collapsed
+// inside the pane vs sharp outside, tint applied, backdrop
+// text blurred (no sharp ink), foreground text sharp, dialog
+// occlusion, pooled targets reallocating only on resize.
+import "../src/ui"
+import "std:os"
+
+var passed = 0
+
+dfn check(cond: Bool, msg: Str) -> Unit:
+    if not cond:
+        panic("FAIL: " + msg)
+    passed = passed + 1
+    println("ok: " + msg)
+    return
+
+var xlib = @dlopen("libX11.so.6")
+
+dfn xsym(name: Str) -> Int:
+    var p = @dlsym(xlib, name)
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = @pbits(p)
+    return bits
+
+dfn lum(px: Int) -> Int:
+    return ((px & 255) + ((px >> 8) & 255) + ((px >> 16) & 255)) / 3
+
+var win = window_open(720, 420, "velo-ui glass live test")
+if not win.ok:
+    println(win.error)
+    panic("window_open failed")
+println("adapter: " + win.adapter)
+
+dfn paint_glass_scene(win: Window) -> Unit:
+    // Sharp vertical stripes, 8px black / 8px white.
+    var x = 0
+    while x < 720:
+        var c = color_rgb(10, 10, 12)
+        if (x / 8) % 2 == 1:
+            c = color_rgb(245, 245, 245)
+        window_quad(win, float(x), 0.0, 8.0, 420.0, 0.0, c)
+        x = x + 8
+    // Backdrop text under the pane: must blur, not redraw sharp.
+    window_text(win, 230.0, 150.0, 28, "UNDER", color_rgb(0, 0, 0))
+    // Frosted pane over the stripes.
+    window_quad_glass(win, 180.0, 90.0, 360.0, 180.0, 24.0, 18.0, color_rgba(245, 240, 233, 120))
+    // Foreground text over the glass: stays sharp.
+    window_text(win, 300.0, 240.0, 28, "Glass", color_rgb(20, 16, 12))
+    // Nested pane over the first: frosts the glass behind it.
+    window_quad_glass(win, 430.0, 200.0, 160.0, 90.0, 18.0, 14.0, color_rgba(240, 235, 228, 150))
+    return
+
+var frames = 0
+while frames < 5 and window_frame(win):
+    paint_glass_scene(win)
+    if frames == 0:
+        check(frame_glass_count(win.frame) == 2, "two glass panes recorded")
+        check(frame_glass_quad_index(win.frame, 0) > 0, "pane quad split recorded")
+        check(frame_glass_glyph_index(win.frame, 0) > 0, "pane glyph split after backdrop text")
+        check(frame_glass_glyph_index(win.frame, 1) > frame_glass_glyph_index(win.frame, 0), "nested pane glyph split later")
+    if not window_present(win):
+        println(win.error)
+        panic("glass window_present failed")
+    frames = frames + 1
+check(frames == 5, "5 glass frames presented")
+check(window_glass_active(win), "true backdrop blur active on live swapchain")
+println("fallbacks=" + str(window_glass_fallbacks(win)) + " direct=" + str(win.sc.glass_fallbacks) + " reallocs=" + str(win.sc.glass_reallocs) + " gw=" + str(win.sc.glass_w) + " gh=" + str(win.sc.glass_h) + " broken=" + str(win.sc.glass_broken_w) + "x" + str(win.sc.glass_broken_h) + " usage=" + str(win.sc.usage))
+check(window_glass_fallbacks(win) == 0, "zero translucent fallbacks")
+var reallocs_1 = win.sc.glass_reallocs
+check(reallocs_1 == 1, "pooled glass targets allocated once")
+sleep_ms(150)
+
+// Stripe contrast: sharp outside the pane, collapsed inside.
+var out_min = 255
+var out_max = 0
+var in_min = 255
+var in_max = 0
+var in_sum = 0
+var in_n = 0
+var sx = 200
+while sx < 520:
+    var po = window_read_pixel(win, sx, 40)
+    var pi = window_read_pixel(win, sx, 180)
+    if po >= 0:
+        if lum(po) < out_min:
+            out_min = lum(po)
+        if lum(po) > out_max:
+            out_max = lum(po)
+    if pi >= 0:
+        if lum(pi) < in_min:
+            in_min = lum(pi)
+        if lum(pi) > in_max:
+            in_max = lum(pi)
+        in_sum = in_sum + lum(pi)
+        in_n = in_n + 1
+    sx = sx + 1
+println("outside lum " + str(out_min) + ".." + str(out_max) + " inside lum " + str(in_min) + ".." + str(in_max) + " mean " + str(in_sum / in_n))
+check(out_max - out_min > 180, "stripes sharp outside pane")
+check(in_max - in_min < 70, "stripe contrast collapsed inside pane (blurred, not translucent-sharp)")
+check(in_sum / in_n > 150, "cream tint applied over blurred backdrop")
+
+// Backdrop text "UNDER" (y ~122..150): no sharp black ink left.
+var sharp_ink = 0
+var by = 118
+while by < 156:
+    var bx = 225
+    while bx < 340:
+        var bp = window_read_pixel(win, bx, by)
+        if bp >= 0 and lum(bp) < 60:
+            sharp_ink = sharp_ink + 1
+        bx = bx + 1
+    by = by + 1
+println("backdrop sharp ink px=" + str(sharp_ink))
+check(sharp_ink == 0, "backdrop text blurred under pane")
+
+// Foreground text "Glass" (y ~212..240): sharp dark ink present.
+var fg_ink = 0
+var fy = 208
+while fy < 246:
+    var fx = 295
+    while fx < 390:
+        var fp = window_read_pixel(win, fx, fy)
+        if fp >= 0 and lum(fp) < 80:
+            fg_ink = fg_ink + 1
+        fx = fx + 1
+    fy = fy + 1
+println("foreground ink px=" + str(fg_ink))
+check(fg_ink > 40, "foreground text sharp over glass")
+
+// Nested pane interior is frosted too (contrast collapsed).
+var n_min = 255
+var n_max = 0
+var nx = 460
+while nx < 560:
+    var np = window_read_pixel(win, nx, 245)
+    if np >= 0:
+        if lum(np) < n_min:
+            n_min = lum(np)
+        if lum(np) > n_max:
+            n_max = lum(np)
+    nx = nx + 1
+println("nested lum " + str(n_min) + ".." + str(n_max))
+check(n_max - n_min < 60, "nested pane frosted over first pane")
+
+// Segment occlusion with glass in the same frame: dialog quad
+// after a segment mark covers text declared before it.
+var seg_frames = 0
+while seg_frames < 3 and window_frame(win):
+    paint_glass_scene(win)
+    window_text(win, 90.0, 360.0, 24, "under dialog", color_rgb(255, 255, 255))
+    window_segment_mark(win)
+    window_quad(win, 60.0, 320.0, 300.0, 70.0, 12.0, color_rgb(200, 30, 30))
+    if not window_present(win):
+        println(win.error)
+        panic("segmented glass present failed")
+    seg_frames = seg_frames + 1
+check(window_glass_active(win), "glass still active with segment dialog")
+sleep_ms(150)
+var dialog_px = window_read_pixel(win, 200, 350)
+if dialog_px >= 0:
+    check((dialog_px & 255) >= 170 and ((dialog_px >> 16) & 255) <= 70, "dialog covers text in glass frame")
+
+// Resize sequence: pooled targets reallocate once at the new
+// size, then stay pooled; blur stays active, no fallback.
+[unlock-memory-partial]:
+    @call_ptr(@pfrombits(xsym("XResizeWindow")), win.xw.display, win.xw.window, 560, 340)
+    @call_ptr(@pfrombits(xsym("XFlush")), win.xw.display)
+sleep_ms(200)
+var rs_frames = 0
+while rs_frames < 6 and window_frame(win):
+    paint_glass_scene(win)
+    println("rs frame " + str(rs_frames) + " win=" + str(win.width) + "x" + str(win.height) + " sc=" + str(win.sc.width) + "x" + str(win.sc.height) + " reallocs=" + str(win.sc.glass_reallocs) + " recreates=" + str(win.sc.recreates))
+    if not window_present(win):
+        println(win.error)
+        panic("post-resize glass present failed")
+    rs_frames = rs_frames + 1
+println("reallocs before=" + str(reallocs_1) + " after resize=" + str(win.sc.glass_reallocs) + " size=" + str(win.sc.width) + "x" + str(win.sc.height))
+check(win.sc.width == 560 and win.sc.height == 340, "swapchain recreated at resized extent")
+check(win.sc.glass_reallocs == reallocs_1 + 1, "glass targets reallocated once on resize")
+check(window_glass_active(win) and window_glass_fallbacks(win) == 0, "true blur after resize, still no fallback")
+sleep_ms(150)
+var rs_min = 255
+var rs_max = 0
+var rx = 220
+while rx < 500:
+    var rp = window_read_pixel(win, rx, 180)
+    if rp >= 0:
+        if lum(rp) < rs_min:
+            rs_min = lum(rp)
+        if lum(rp) > rs_max:
+            rs_max = lum(rp)
+    rx = rx + 1
+println("post-resize inside lum " + str(rs_min) + ".." + str(rs_max))
+check(rs_max - rs_min < 70, "blur still collapses contrast after resize")
+
+// Live glass soak (BUG-11): 1500 presented glass frames must
+// plateau -- pooled targets/VB/scratch, borrowed instance
+// buffer, no per-frame array returns into structs.
+var rss_buf = @alloc(8192)
+dfn rss_kb() -> Int:
+    var path = "/proc/self/status" + str_from_bytes(make_array(1, 0))
+    var fd = -1
+    var n = 0
+    [unlock-memory-partial]:
+        fd = @open(@str_ptr(path), 0)
+        if fd >= 0:
+            n = @read(fd, rss_buf, 8192)
+            @close(fd)
+    if n <= 0:
+        return -1
+    var bytes = make_array(0, 0)
+    var bi = 0
+    while bi < n:
+        var b = 0
+        [unlock-memory-partial]:
+            b = @load_u8(@pfrombits(@pbits(rss_buf) + bi))
+        push(bytes, b)
+        bi = bi + 1
+    var txt = str_from_bytes(bytes)
+    var i = 0
+    while i + 6 < len(txt):
+        if slice(txt, i, i + 6) == "VmRSS:":
+            var j = i + 6
+            while j < len(txt) and (txt[j] == 32 or txt[j] == 9):
+                j = j + 1
+            var v = 0
+            while j < len(txt) and txt[j] >= 48 and txt[j] <= 57:
+                v = v * 10 + (txt[j] - 48)
+                j = j + 1
+            return v
+        i = i + 1
+    return -1
+
+var soak_warm = 0
+while soak_warm < 100 and window_frame(win):
+    paint_glass_scene(win)
+    if not window_present(win):
+        panic("soak warmup present failed")
+    soak_warm = soak_warm + 1
+var rss_before = rss_kb()
+var reallocs_before = win.sc.glass_reallocs
+var soak_frames = 0
+while soak_frames < 1500 and window_frame(win):
+    paint_glass_scene(win)
+    if not window_present(win):
+        panic("soak present failed")
+    soak_frames = soak_frames + 1
+var rss_after = rss_kb()
+println("live glass soak: rss " + str(rss_before) + " -> " + str(rss_after) + " KB over " + str(soak_frames) + " frames")
+check(soak_frames == 1500, "soak frames presented")
+check(rss_after - rss_before < 1024, "live glass RSS plateau (<1 MB / 1500 frames)")
+check(win.sc.glass_reallocs == reallocs_before, "no glass realloc during soak")
+check(window_glass_active(win) and window_glass_fallbacks(win) == 0, "glass active, zero fallbacks after soak")
+
+// No-glass frame: fast path unchanged, glass_active false.
+if window_frame(win):
+    window_quad(win, 60.0, 60.0, 200.0, 120.0, 16.0, color_rgb(79, 93, 255))
+    if not window_present(win):
+        panic("plain present after glass failed")
+    check(not window_glass_active(win), "no panes -> glass inactive (fast path)")
+
+window_close(win)
+check(win.closed, "closed")
+println("velo-ui glass live PASS " + str(passed) + " checks")

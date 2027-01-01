@@ -18,6 +18,7 @@
 // with platform header blocks, so user code never names a platform.
 
 import "pkg:velo-gpu/gpu"
+import "std:math"
 
 // ---- host capability bits (gated features degrade cleanly) ----
 const CAP_TRIS = 1
@@ -85,22 +86,119 @@ struct Frame:
     qg: [Int]
     qb: [Int]
     qa: [Int]
+    qmode: [Int]
+    q2r: [Int]
+    q2g: [Int]
+    q2b: [Int]
+    q2a: [Int]
+    qborder: [Float]
+    qblur: [Float]
+    qangle: [Float]
+    qclipx: [Float]
+    qclipy: [Float]
+    qclipw: [Float]
+    qcliph: [Float]
+    qclipr: [Float]
     texts: [Str]
     tx: [Float]
     ty: [Float]
     tsize: [Float]
+    tclipx: [Float]
+    tclipy: [Float]
+    tclipw: [Float]
+    tcliph: [Float]
     qcount: Int
     tcount: Int
     inst: [Float]
+    clip_x: Float
+    clip_y: Float
+    clip_w: Float
+    clip_h: Float
+    clip_r: Float
+    gx: [Float]
+    gy: [Float]
+    gw: [Float]
+    gh: [Float]
+    gradius: [Float]
+    gblur: [Float]
+    gtint: [Int]
+    gquad: [Int]
+    gglyph: [Int]
+    gtri: [Int]
+    ginst: [Float]
+    gcount: Int
+    glass_at_quad: Int
+    glass_at_glyph: Int
+    glass_pending_glyph: Int
+    tris: [Float]
+    tricount: Int
+    seg_qends: [Int]
+    seg_gends: [Int]
+    seg_tends: [Int]
+    segcount: Int
 
 dfn frame_new() -> Frame:
-    return Frame(make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), 0, 0, make_array(0, 0.0))
+    return Frame(make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, ""), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), 0, 0, make_array(0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0, make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), 0, -1, -1, -1, make_array(0, 0.0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0)
 
 dfn frame_clear(f: Frame) -> Unit:
     f.qcount = 0
     f.tcount = 0
+    f.clip_x = 0.0
+    f.clip_y = 0.0
+    f.clip_w = 0.0
+    f.clip_h = 0.0
+    f.clip_r = 0.0
+    f.gcount = 0
+    f.glass_at_quad = -1
+    f.glass_at_glyph = -1
+    f.glass_pending_glyph = -1
+    f.tricount = 0
+    f.segcount = 0
 
-dfn frame_quad(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, c: Int) -> Unit:
+// Per-instance clip, captured by every quad (and text run)
+// declared while it is set. Clip w or h <= 0 means no clip.
+// frame_clip is a hard rectangle; frame_clip_rounded adds a
+// corner radius (phase 11: rides params.w of the quad lane,
+// stride unchanged; glyph/image lanes still clip rectangular).
+// The caller owns nesting: intersect before setting, restore
+// after.
+dfn frame_clip(f: Frame, x: Float, y: Float, w: Float, h: Float) -> Unit:
+    f.clip_x = x
+    f.clip_y = y
+    f.clip_w = w
+    f.clip_h = h
+    f.clip_r = 0.0
+
+dfn frame_clip_rounded(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float) -> Unit:
+    f.clip_x = x
+    f.clip_y = y
+    f.clip_w = w
+    f.clip_h = h
+    f.clip_r = radius
+
+dfn frame_clip_clear(f: Frame) -> Unit:
+    f.clip_x = 0.0
+    f.clip_y = 0.0
+    f.clip_w = 0.0
+    f.clip_h = 0.0
+    f.clip_r = 0.0
+
+// Quad modes in the 22-float instance lane: 0 fill, 1 fill +
+// inside border (border_w ring in color2), 2 vertical gradient
+// (color top -> color2 bottom), 3 shadow (soft rounded rect,
+// blur falloff; rect already expanded by blur, radius + blur),
+// 4 radial gradient (color centre -> color2 corners), 5 dashed
+// border (border_w ring in color2, 12px dash period), 6 liquid
+// metal (color base metal, color2 highlight tint, seed/phase in
+// the border_w slot = params.x), 7 glass fallback (translucent
+// fill), 8 lit card (SDF point light; see frame_quad_lit),
+// 9 cast shadow (sphere-traced occlusion; see
+// frame_quad_cast_shadow), 10 grain gradient, 11 Bayer dither
+// gradient, 12 mesh gradient, 13 radial glow, 14 fluted glass
+// (FX fills; see frame_quad_grain and friends). The angle
+// argument rides params.z; modes 8/9 use it (elevation /
+// penumbra softness), every other mode passes 0.
+dfn _frame_quad_ex(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, c: Int, mode: Int, c2: Int, border_w: Float, blur: Float, angle: Float) -> Unit:
     var i = f.qcount
     if i >= len(f.qx):
         push(f.qx, x)
@@ -112,6 +210,19 @@ dfn frame_quad(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, 
         push(f.qg, color_g(c))
         push(f.qb, color_b(c))
         push(f.qa, color_a(c))
+        push(f.qmode, mode)
+        push(f.q2r, color_r(c2))
+        push(f.q2g, color_g(c2))
+        push(f.q2b, color_b(c2))
+        push(f.q2a, color_a(c2))
+        push(f.qborder, border_w)
+        push(f.qblur, blur)
+        push(f.qangle, angle)
+        push(f.qclipx, f.clip_x)
+        push(f.qclipy, f.clip_y)
+        push(f.qclipw, f.clip_w)
+        push(f.qcliph, f.clip_h)
+        push(f.qclipr, f.clip_r)
     else:
         f.qx[i] = x
         f.qy[i] = y
@@ -122,7 +233,448 @@ dfn frame_quad(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, 
         f.qg[i] = color_g(c)
         f.qb[i] = color_b(c)
         f.qa[i] = color_a(c)
+        f.qmode[i] = mode
+        f.q2r[i] = color_r(c2)
+        f.q2g[i] = color_g(c2)
+        f.q2b[i] = color_b(c2)
+        f.q2a[i] = color_a(c2)
+        f.qborder[i] = border_w
+        f.qblur[i] = blur
+        f.qangle[i] = angle
+        f.qclipx[i] = f.clip_x
+        f.qclipy[i] = f.clip_y
+        f.qclipw[i] = f.clip_w
+        f.qcliph[i] = f.clip_h
+        f.qclipr[i] = f.clip_r
     f.qcount = i + 1
+
+dfn frame_quad(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, c: Int) -> Unit:
+    _frame_quad_ex(f, x, y, w, h, radius, c, 0, c, 0.0, 0.0, 0.0)
+
+dfn frame_quad_border(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, fill_c: Int, border_w: Float, border_c: Int) -> Unit:
+    _frame_quad_ex(f, x, y, w, h, radius, fill_c, 1, border_c, border_w, 0.0, 0.0)
+
+dfn frame_quad_gradient(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, top_c: Int, bottom_c: Int) -> Unit:
+    _frame_quad_ex(f, x, y, w, h, radius, top_c, 2, bottom_c, 0.0, 0.0, 0.0)
+
+// Shadow of the box (x, y, w, h, radius): expands the rect by
+// blur on every side and passes radius + blur, per the lane
+// contract. Draw before the box itself.
+dfn frame_quad_shadow(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, blur: Float, c: Int) -> Unit:
+    _frame_quad_ex(f, x - blur, y - blur, w + 2.0 * blur, h + 2.0 * blur, radius + blur, c, 3, c, 0.0, blur, 0.0)
+
+// Radial gradient: center_c at the centre to edge_c at the
+// corners (distance normalized by the half-diagonal).
+dfn frame_quad_radial(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, center_c: Int, edge_c: Int) -> Unit:
+    _frame_quad_ex(f, x, y, w, h, radius, center_c, 4, edge_c, 0.0, 0.0, 0.0)
+
+// Dashed border: fill inside, dashed ring of border_w px in
+// border_c along the perimeter (12px period, 7 on, 5 off).
+dfn frame_quad_dashed(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, fill_c: Int, border_w: Float, border_c: Int) -> Unit:
+    _frame_quad_ex(f, x, y, w, h, radius, fill_c, 5, border_c, border_w, 0.0, 0.0)
+
+// Liquid metal: deterministic metallic flow (warped sine bands,
+// specular streaks, dark troughs, rim light) shaded in the
+// shader from local coords. base_c is the metal colour (chrome
+// grey, gold, rose, gunmetal), tint_c the highlight tint, seed
+// a phase so adjacent tiles flow differently (e.g. tile index).
+// The seed rides the border_w slot (params.x) of the lane.
+dfn frame_quad_metal(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, base_c: Int, tint_c: Int, seed: Float) -> Unit:
+    _frame_quad_ex(f, x, y, w, h, radius, base_c, 6, tint_c, seed, 0.0, 0.0)
+
+// Lit card (mode 8): a rounded card lit by a point light, shaded
+// by true SDF math in the quad shader -- face gradient toward
+// the light, rim highlight on the light-facing edge, rim
+// darkening opposite, a directional soft shadow cast away from
+// the light, and an ambient glow around the card and the light
+// point. (x, y, w, h, radius) is the card itself; the emitted
+// rect is expanded by pad = 24 + elevation * 6 on every side so
+// the shadow and glow have room, and the shader derives the
+// same pad from params.z to recover the card half-size (centre
+// unchanged, radius is the card radius). light_x/light_y are
+// absolute frame coordinates; they ride params.x/params.y as an
+// offset from the card centre. elevation (px, ~4..16) rides
+// params.z (the former angle slot); params.w stays the clip
+// radius. face_c is the card face, light_c the light colour:
+// its rgb is the light colour and its alpha byte is replaced by
+// the intensity encoding clamp(intensity / 2, 0, 1) * 255, so
+// intensity is 0..2 and the shader recovers it as color2.a * 2.
+// Intensity 0 degenerates to a plain card exactly. The record
+// is still 22 floats; mode 8 is new, so a presenter that does
+// not know it (the wasm presenter today) renders the expanded
+// rect as a plain fill until it learns the mode -- clip the
+// card or gate on host support there.
+dfn frame_quad_lit(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, face_c: Int, light_c: Int, light_x: Float, light_y: Float, intensity: Float, elevation: Float) -> Unit:
+    // Multiplications, not w / 2.0: a division literal in this
+    // expression clobbers light_x/light_y on compiler 0.3.1
+    // (measured: both read back as 2.0).
+    var centre_x = x + w * 0.5
+    var centre_y = y + h * 0.5
+    var off_x = light_x - centre_x
+    var off_y = light_y - centre_y
+    var elev = fclamp(elevation, 0.0, 64.0)
+    var pad = 24.0 + elev * 6.0
+    var inten = fclamp(intensity, 0.0, 2.0)
+    var alpha_byte = int(inten / 2.0 * 255.0 + 0.5)
+    var light_packed = color_rgba(color_r(light_c), color_g(light_c), color_b(light_c), alpha_byte)
+    _frame_quad_ex(f, x - pad, y - pad, w + 2.0 * pad, h + 2.0 * pad, radius, face_c, 8, light_packed, off_x, off_y, elev)
+
+// Cast shadow (mode 9, phase 20 lighting occlusion): the
+// shadow a raised caster card (x, y, w, h, radius) throws
+// from a point light at absolute (light_x, light_y), sphere-
+// traced through the caster's rounded-rect SDF in the shader
+// so the penumbra is contact-hard at the caster edge and
+// widens with distance from it. The emitted rect is the
+// caster expanded by reach px on every side (shadow room);
+// reach rides color2.r encoded as reach/512 (byte-quantized,
+// ~2px steps), light offset params.x/params.y, penumbra
+// softness k params.z (larger = sharper, ~4 soft .. 32
+// hard). shadow_c is the shadow tint; its alpha is the
+// strength (0..255). Alpha is masked inside the caster, so
+// emitting after the receiver face (and clipping to the
+// receiver with frame_clip_rounded) darkens the receiver
+// and any glow already painted under it, never the caster
+// itself. One emission per caster/receiver pair is the
+// scene-level occlusion model; velo-carve paint does that
+// pairing for lit() cards automatically.
+dfn frame_quad_cast_shadow(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, shadow_c: Int, light_x: Float, light_y: Float, reach: Float, softness: Float) -> Unit:
+    var centre_x = x + w * 0.5
+    var centre_y = y + h * 0.5
+    var r = fclamp(reach, 1.0, 512.0)
+    var reach_byte = int(r / 512.0 * 255.0 + 0.5)
+    var reach_packed = color_rgba(reach_byte, 0, 0, 255)
+    _frame_quad_ex(f, x - r, y - r, w + 2.0 * r, h + 2.0 * r, radius, shadow_c, 9, reach_packed, light_x - centre_x, light_y - centre_y, fclamp(softness, 1.0, 64.0))
+
+// Grain gradient (mode 10): vertical top_c -> bottom_c with
+// mono film grain of the given amount (0..1, ~0.1 subtle);
+// seed phases the hash so adjacent panels differ.
+dfn frame_quad_grain(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, top_c: Int, bottom_c: Int, amount: Float, seed: Float) -> Unit:
+    _frame_quad_ex(f, x, y, w, h, radius, top_c, 10, bottom_c, fclamp(amount, 0.0, 1.0), seed, 0.0)
+
+// Dither gradient (mode 11): Bayer 4x4 ordered dither
+// between top_c and bottom_c by vertical position; cell_px
+// is the dither cell size in px (1 = finest), seed offsets
+// the matrix.
+dfn frame_quad_dither(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, top_c: Int, bottom_c: Int, cell_px: Float, seed: Float) -> Unit:
+    _frame_quad_ex(f, x, y, w, h, radius, top_c, 11, bottom_c, fclamp(cell_px, 1.0, 16.0), seed, 0.0)
+
+// Mesh gradient (mode 12): four drifting colour points
+// blended by gaussian weights; the points carry c1, c2 and
+// their channel-rotated hues (the lane names two colours).
+// seed lays out the points, drift is an animatable phase.
+dfn frame_quad_mesh(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, c1: Int, c2: Int, seed: Float, drift: Float) -> Unit:
+    _frame_quad_ex(f, x, y, w, h, radius, c1, 12, c2, seed, drift, 0.0)
+
+// Radial glow (mode 13): core_c at the centre to edge_c at
+// the rim, alpha falling as exp(-softness * r^2) with r
+// normalized by the smaller half-size; intensity multiplies
+// the alpha. A square rect with radius = w/2 is a round
+// lamp glow; edge_c alpha is the peak strength.
+dfn frame_quad_glow(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, edge_c: Int, core_c: Int, softness: Float, intensity: Float) -> Unit:
+    _frame_quad_ex(f, x, y, w, h, radius, edge_c, 13, core_c, fclamp(softness, 0.1, 16.0), fclamp(intensity, 0.0, 4.0), 0.0)
+
+// Fluted glass (mode 14): vertical reeded ribs over a
+// top_c -> bottom_c gradient; rib_w is the rib width in px,
+// strength 0..1. Shading approximation (no backdrop
+// refraction; see the shader note).
+dfn frame_quad_fluted(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, top_c: Int, bottom_c: Int, rib_w: Float, strength: Float) -> Unit:
+    _frame_quad_ex(f, x, y, w, h, radius, top_c, 14, bottom_c, fclamp(rib_w, 2.0, 128.0), fclamp(strength, 0.0, 1.0), 0.0)
+
+// Backdrop-blur glass pane (phase 11; live true blur phase
+// 33). Records the pane in the frame glass lane and also emits
+// a mode-7 translucent fallback quad, so hosts without a
+// backdrop pass (wasm, rasterizer, or a live presenter whose
+// pooled backdrop targets failed to allocate) still show a
+// frosted tint instead of nothing. A live presenter with true
+// blur (D3D12 + Vulkan swapchain, phase 33) draws the pane in
+// place of that fallback quad, in declaration order: it
+// snapshots everything painted before the pane, so each pane
+// also records its split points -- quad index (the fallback
+// itself), glyph count and tri vertex count declared before
+// it. tint alpha is the tint strength over the blurred
+// backdrop. The first pane also records the legacy quad/glyph
+// split points the single-snapshot offscreen composite
+// (velo-gpu vk_draw_glass) splits at. Callers with a glyph lane
+// must frame_glass_glyph_mark immediately before EVERY pane
+// (the mark is consumed by the next pane) so backdrop text
+// blurs instead of redrawing sharp over the glass; the tri
+// split is read from the frame directly.
+dfn frame_quad_glass(f: Frame, x: Float, y: Float, w: Float, h: Float, radius: Float, blur_radius: Float, tint: Int) -> Unit:
+    if f.gcount == 0:
+        f.glass_at_quad = f.qcount
+    var glyph_at = f.glass_pending_glyph
+    if glyph_at < 0:
+        glyph_at = 0
+    f.glass_pending_glyph = -1
+    var i = f.gcount
+    if i >= len(f.gx):
+        push(f.gx, x)
+        push(f.gy, y)
+        push(f.gw, w)
+        push(f.gh, h)
+        push(f.gradius, radius)
+        push(f.gblur, blur_radius)
+        push(f.gtint, tint)
+        push(f.gquad, f.qcount)
+        push(f.gglyph, glyph_at)
+        push(f.gtri, f.tricount)
+    else:
+        f.gx[i] = x
+        f.gy[i] = y
+        f.gw[i] = w
+        f.gh[i] = h
+        f.gradius[i] = radius
+        f.gblur[i] = blur_radius
+        f.gtint[i] = tint
+        f.gquad[i] = f.qcount
+        f.gglyph[i] = glyph_at
+        f.gtri[i] = f.tricount
+    f.gcount = i + 1
+    _frame_quad_ex(f, x, y, w, h, radius, tint, 7, tint, 0.0, blur_radius, 0.0)
+
+dfn frame_glass_count(f: Frame) -> Int:
+    return f.gcount
+
+// Quad-lane index of pane i's mode-7 fallback quad, so a
+// presenter with a backdrop pass can draw the blurred pane in
+// place of that quad, in segment order, instead of
+// double-tinting. -1 out of range.
+dfn frame_glass_quad_index(f: Frame, i: Int) -> Int:
+    if i < 0 or i >= f.gcount:
+        return 0 - 1
+    return f.gquad[i]
+
+// Glyph / tri-vertex counts declared before pane i: a true-blur
+// presenter flushes those lane ranges into the backdrop before
+// snapshotting, so backdrop text and icons blur under the pane
+// instead of redrawing sharp over it. -1 out of range.
+dfn frame_glass_glyph_index(f: Frame, i: Int) -> Int:
+    if i < 0 or i >= f.gcount:
+        return 0 - 1
+    return f.gglyph[i]
+
+dfn frame_glass_tri_index(f: Frame, i: Int) -> Int:
+    if i < 0 or i >= f.gcount:
+        return 0 - 1
+    return f.gtri[i]
+
+// Borrowed capacity arrays for handing the per-pane split
+// points to a velo-gpu glass present: only the first
+// frame_glass_count entries are valid, reused next frame like
+// frame_segment_quad_ends.
+dfn frame_glass_quad_indices(f: Frame) -> [Int]:
+    return f.gquad
+
+dfn frame_glass_glyph_indices(f: Frame) -> [Int]:
+    return f.gglyph
+
+dfn frame_glass_tri_indices(f: Frame) -> [Int]:
+    return f.gtri
+
+// Mark the glyph count declared before the next glass pane.
+// Consumed by that pane; call before every pane. The first
+// mark of the frame also sets the legacy glass_at_glyph split
+// for the single-snapshot offscreen composite.
+dfn frame_glass_glyph_mark(f: Frame, glyph_count: Int) -> Unit:
+    if f.glass_at_glyph < 0:
+        f.glass_at_glyph = glyph_count
+    f.glass_pending_glyph = glyph_count
+
+// Glass panes as 16-float image-lane instances for the
+// backdrop-blur composite (uv_rect.w = -1 marker; see
+// velo-gpu image.frag). Border width 0: callers draw their
+// own border quad over the glass (foreground), which also
+// keeps the fallback path bordered. The returned array is the
+// frame's own reusable buffer (phase 33: the live present
+// calls this every frame, so a fresh array per frame would
+// leak under BUG-11); borrowed until the next call or
+// frame_clear, present it, do not keep it across frames.
+// Writes are scalar by index -- no per-pane array literal.
+dfn frame_glass_instances(f: Frame) -> [Float]:
+    var need = f.gcount * 16
+    while len(f.ginst) < need:
+        push(f.ginst, 0.0)
+    var i = 0
+    while i < f.gcount:
+        var tint = f.gtint[i]
+        var base = i * 16
+        f.ginst[base] = f.gx[i]
+        f.ginst[base + 1] = f.gy[i]
+        f.ginst[base + 2] = f.gw[i]
+        f.ginst[base + 3] = f.gh[i]
+        f.ginst[base + 4] = f.gradius[i]
+        f.ginst[base + 5] = 0.0
+        f.ginst[base + 6] = f.gblur[i]
+        f.ginst[base + 7] = -1.0
+        f.ginst[base + 8] = float(color_r(tint)) / 255.0
+        f.ginst[base + 9] = float(color_g(tint)) / 255.0
+        f.ginst[base + 10] = float(color_b(tint)) / 255.0
+        f.ginst[base + 11] = float(color_a(tint)) / 255.0
+        f.ginst[base + 12] = f.gx[i]
+        f.ginst[base + 13] = f.gy[i]
+        f.ginst[base + 14] = f.gw[i]
+        f.ginst[base + 15] = f.gh[i]
+        i = i + 1
+    return f.ginst
+
+// Triangle lane (phase 11): one filled triangle, per-vertex
+// pos + color + current clip + signed edge distances, 13
+// floats per vertex (TRI_LANE_STRIDE_FLOATS). tri_lane_expand
+// (velo-gpu contract core) expands the vertices 1px outward
+// and computes the edge distances the GPU lane turns into
+// analytic AA coverage; the software rasterizer reads the
+// same expanded form. Vector icons triangulate into this
+// lane. Segmented with quads/glyphs on the swapchain and
+// offscreen hosts; unsegmented offscreen it draws last.
+// Wasm hosts do not present it yet (recorded gap), the
+// rasterizer does.
+dfn frame_tri(f: Frame, x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float, c: Int) -> Unit:
+    // Expand straight into the reused lane buffer, all math
+    // inline with scalar locals: tri_lane_expand returning a
+    // fresh array per triangle leaked ~1.3 kB/triangle/frame
+    // and the helper-param array-write variant still leaked
+    // ~235 B/triangle/frame (BUG-11 arena pattern; icons made
+    // it ~685 MB/1000 frames in the demo, 2026-12-31). Math
+    // mirrors tri_lane_expand_into in velo-gpu gpu.velo.
+    var need = (f.tricount + 3) * TRI_LANE_STRIDE_FLOATS
+    while len(f.tris) < need:
+        push(f.tris, 0.0)
+    var base = f.tricount * TRI_LANE_STRIDE_FLOATS
+    var r = float(color_r(c)) / 255.0
+    var g = float(color_g(c)) / 255.0
+    var b = float(color_b(c)) / 255.0
+    var a = float(color_a(c)) / 255.0
+    var area2 = (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1)
+    if area2 < 0.000001 and area2 > 0.0 - 0.000001:
+        f.tris[base] = x1
+        f.tris[base + 1] = y1
+        f.tris[base + 13] = x2
+        f.tris[base + 14] = y2
+        f.tris[base + 26] = x3
+        f.tris[base + 27] = y3
+        var di = 0
+        while di < 3:
+            var o = base + di * TRI_LANE_STRIDE_FLOATS
+            f.tris[o + 2] = r
+            f.tris[o + 3] = g
+            f.tris[o + 4] = b
+            f.tris[o + 5] = a
+            f.tris[o + 6] = f.clip_x
+            f.tris[o + 7] = f.clip_y
+            f.tris[o + 8] = f.clip_w
+            f.tris[o + 9] = f.clip_h
+            f.tris[o + 10] = 1000.0
+            f.tris[o + 11] = 1000.0
+            f.tris[o + 12] = 1000.0
+            di = di + 1
+        f.tricount = f.tricount + 3
+        return
+    // Inward edge normals n0 (edge 2->3), n1 (3->1), n2 (1->2).
+    var dx0 = x3 - x2
+    var dy0 = y3 - y2
+    var el0 = @sqrt(dx0 * dx0 + dy0 * dy0)
+    var n0x = 0.0
+    var n0y = 0.0
+    if el0 >= 0.000000001:
+        n0x = (0.0 - dy0) / el0
+        n0y = dx0 / el0
+        if n0x * (x1 - x2) + n0y * (y1 - y2) < 0.0:
+            n0x = 0.0 - n0x
+            n0y = 0.0 - n0y
+    var dx1 = x1 - x3
+    var dy1 = y1 - y3
+    var el1 = @sqrt(dx1 * dx1 + dy1 * dy1)
+    var n1x = 0.0
+    var n1y = 0.0
+    if el1 >= 0.000000001:
+        n1x = (0.0 - dy1) / el1
+        n1y = dx1 / el1
+        if n1x * (x2 - x3) + n1y * (y2 - y3) < 0.0:
+            n1x = 0.0 - n1x
+            n1y = 0.0 - n1y
+    var dx2 = x2 - x1
+    var dy2 = y2 - y1
+    var el2 = @sqrt(dx2 * dx2 + dy2 * dy2)
+    var n2x = 0.0
+    var n2y = 0.0
+    if el2 >= 0.000000001:
+        n2x = (0.0 - dy2) / el2
+        n2y = dx2 / el2
+        if n2x * (x3 - x1) + n2y * (y3 - y1) < 0.0:
+            n2x = 0.0 - n2x
+            n2y = 0.0 - n2y
+    // Expanded vertices (miter offset, clamped 4px).
+    var vax = x1
+    var vay = y1
+    var deta = n1x * n2y - n1y * n2x
+    if deta >= 0.000001 or deta <= 0.0 - 0.000001:
+        var uax = (n1y - n2y) / deta
+        var uay = (n2x - n1x) / deta
+        var ula = @sqrt(uax * uax + uay * uay)
+        if ula > 4.0:
+            uax = uax * 4.0 / ula
+            uay = uay * 4.0 / ula
+        vax = x1 + uax
+        vay = y1 + uay
+    var vbx = x2
+    var vby = y2
+    var detb = n2x * n0y - n2y * n0x
+    if detb >= 0.000001 or detb <= 0.0 - 0.000001:
+        var ubx = (n2y - n0y) / detb
+        var uby = (n0x - n2x) / detb
+        var ulb = @sqrt(ubx * ubx + uby * uby)
+        if ulb > 4.0:
+            ubx = ubx * 4.0 / ulb
+            uby = uby * 4.0 / ulb
+        vbx = x2 + ubx
+        vby = y2 + uby
+    var vcx = x3
+    var vcy = y3
+    var detc = n0x * n1y - n0y * n1x
+    if detc >= 0.000001 or detc <= 0.0 - 0.000001:
+        var ucx = (n0y - n1y) / detc
+        var ucy = (n1x - n0x) / detc
+        var ulc = @sqrt(ucx * ucx + ucy * ucy)
+        if ulc > 4.0:
+            ucx = ucx * 4.0 / ulc
+            ucy = ucy * 4.0 / ulc
+        vcx = x3 + ucx
+        vcy = y3 + ucy
+    f.tris[base] = vax
+    f.tris[base + 1] = vay
+    f.tris[base + 10] = n0x * (vax - x2) + n0y * (vay - y2)
+    f.tris[base + 11] = n1x * (vax - x3) + n1y * (vay - y3)
+    f.tris[base + 12] = n2x * (vax - x1) + n2y * (vay - y1)
+    f.tris[base + 13] = vbx
+    f.tris[base + 14] = vby
+    f.tris[base + 23] = n0x * (vbx - x2) + n0y * (vby - y2)
+    f.tris[base + 24] = n1x * (vbx - x3) + n1y * (vby - y3)
+    f.tris[base + 25] = n2x * (vbx - x1) + n2y * (vby - y1)
+    f.tris[base + 26] = vcx
+    f.tris[base + 27] = vcy
+    f.tris[base + 36] = n0x * (vcx - x2) + n0y * (vcy - y2)
+    f.tris[base + 37] = n1x * (vcx - x3) + n1y * (vcy - y3)
+    f.tris[base + 38] = n2x * (vcx - x1) + n2y * (vcy - y1)
+    var vi = 0
+    while vi < 3:
+        var o = base + vi * TRI_LANE_STRIDE_FLOATS
+        f.tris[o + 2] = r
+        f.tris[o + 3] = g
+        f.tris[o + 4] = b
+        f.tris[o + 5] = a
+        f.tris[o + 6] = f.clip_x
+        f.tris[o + 7] = f.clip_y
+        f.tris[o + 8] = f.clip_w
+        f.tris[o + 9] = f.clip_h
+        vi = vi + 1
+    f.tricount = f.tricount + 3
+    return
+
+dfn frame_tri_count(f: Frame) -> Int:
+    return f.tricount
+
+dfn frame_tri_instances(f: Frame) -> [Float]:
+    return f.tris
 
 dfn frame_text(f: Frame, x: Float, y: Float, size: Float, s: Str) -> Unit:
     var i = f.tcount
@@ -131,11 +683,19 @@ dfn frame_text(f: Frame, x: Float, y: Float, size: Float, s: Str) -> Unit:
         push(f.tx, x)
         push(f.ty, y)
         push(f.tsize, size)
+        push(f.tclipx, f.clip_x)
+        push(f.tclipy, f.clip_y)
+        push(f.tclipw, f.clip_w)
+        push(f.tcliph, f.clip_h)
     else:
         f.texts[i] = s
         f.tx[i] = x
         f.ty[i] = y
         f.tsize[i] = size
+        f.tclipx[i] = f.clip_x
+        f.tclipy[i] = f.clip_y
+        f.tclipw[i] = f.clip_w
+        f.tcliph[i] = f.clip_h
     f.tcount = i + 1
 
 dfn frame_quad_count(f: Frame) -> Int:
@@ -144,25 +704,117 @@ dfn frame_quad_count(f: Frame) -> Int:
 dfn frame_text_count(f: Frame) -> Int:
     return f.tcount
 
+// ---- ordered segments: quad/glyph interleaving within one
+// present ----
+// A present that draws the whole quad lane then the whole glyph
+// lane puts every glyph over every quad, so text declared under
+// a later dialog quad still renders on top of the dialog.
+// frame_segment_mark records a paint-order boundary at the
+// current quad count plus the caller's current glyph count
+// (glyph_lane_count of the lane being built alongside, or the
+// frame text-run count on hosts that present text runs: wasm,
+// headless text_draw_frame). Present then draws, per segment,
+// quads[q_prev..q_end] then glyphs[g_prev..g_end], and the
+// remainder after the last boundary the same way. Mark before
+// declaring an overlay (dialog, menu, tooltip) whose quads must
+// cover text declared earlier. No marks = one segment = the
+// historical all-quads-then-all-glyphs order, byte-identical.
+// The image lane is not segmented (drawn last, as before).
+// The triangle lane (vector icons) IS segmented since
+// 2026-12-31: each boundary also records the tri vertex
+// count, and present draws quads, glyphs, then tris per
+// segment, so an overlay quad covers icons declared before
+// it exactly as it covers text. Duplicate/empty marks (neither
+// lane advanced since the previous boundary, including a mark
+// at 0,0) and marks whose glyph_count went backwards are
+// ignored, so boundaries stay monotonic. Capacity buffers like
+// the other lanes: frame_clear only resets the count.
+dfn frame_segment_mark(f: Frame, glyph_count: Int) -> Unit:
+    var q_end = f.qcount
+    var g_end = glyph_count
+    if g_end < 0:
+        g_end = 0
+    var t_end = f.tricount
+    var prev_q = 0
+    var prev_g = 0
+    var prev_t = 0
+    if f.segcount > 0:
+        prev_q = f.seg_qends[f.segcount - 1]
+        prev_g = f.seg_gends[f.segcount - 1]
+        prev_t = f.seg_tends[f.segcount - 1]
+    if g_end < prev_g:
+        return
+    if q_end == prev_q and g_end == prev_g and t_end == prev_t:
+        return
+    var i = f.segcount
+    if i >= len(f.seg_qends):
+        push(f.seg_qends, q_end)
+        push(f.seg_gends, g_end)
+        push(f.seg_tends, t_end)
+    else:
+        f.seg_qends[i] = q_end
+        f.seg_gends[i] = g_end
+        f.seg_tends[i] = t_end
+    f.segcount = i + 1
+
+// Number of recorded boundaries (0 = single segment).
+dfn frame_segment_count(f: Frame) -> Int:
+    return f.segcount
+
+// Boundary i (0-based): quads/glyphs with index < end belong to
+// segment i or earlier. -1 when i is out of range.
+dfn frame_segment_quad_end(f: Frame, i: Int) -> Int:
+    if i < 0 or i >= f.segcount:
+        return 0 - 1
+    return f.seg_qends[i]
+
+dfn frame_segment_glyph_end(f: Frame, i: Int) -> Int:
+    if i < 0 or i >= f.segcount:
+        return 0 - 1
+    return f.seg_gends[i]
+
+// Borrowed capacity arrays for handing the boundaries to a
+// velo-gpu segmented present: only the first
+// frame_segment_count entries are valid, and the arrays are
+// reused by the next frame, like frame_instances.
+dfn frame_segment_quad_ends(f: Frame) -> [Int]:
+    return f.seg_qends
+
+dfn frame_segment_glyph_ends(f: Frame) -> [Int]:
+    return f.seg_gends
+
+dfn frame_segment_tri_ends(f: Frame) -> [Int]:
+    return f.seg_tends
+
+dfn frame_segment_tri_end(f: Frame, i: Int) -> Int:
+    if i < 0 or i >= f.segcount:
+        return 0 - 1
+    return f.seg_tends[i]
+
 dfn frame_summary(f: Frame) -> Str:
     return "frame quads=" + str(f.qcount) + " texts=" + str(f.tcount)
 
 // The returned array is the frame's own reusable buffer, borrowed
 // until the next frame_instances/frame_clear: present it, do not
-// keep it across frames. Pack the quad lane into the flat 10-float instance format every
-// GPU host presents (x, y, w, h, r, g, b, a, radius, pad; colors
-// 0..1). This is the one call user code needs between declaring a
-// frame and presenting it -- the lane layout stays a package
-// detail, not something every app re-derives by hand.
+// keep it across frames. Pack the quad lane into the flat
+// 22-float instance format every GPU host presents:
+// rect(x,y,w,h) color(r,g,b,a) misc(radius,mode) color2(r,g,b,a)
+// params(border_w,blur,angle,clip_radius) clip(x,y,w,h);
+// colors 0..1. Mode 8 repurposes params as (light_off_x,
+// light_off_y, elevation, clip_radius); see frame_quad_lit.
+// Clip w or h <= 0 means no clip. This is the one
+// call user code needs between declaring a frame and presenting
+// it -- the lane layout stays a package detail, not something
+// every app re-derives by hand.
 dfn frame_instances(f: Frame) -> [Float]:
-    var need = f.qcount * 10
+    var need = f.qcount * 22
     while len(f.inst) > need:
         pop(f.inst)
     while len(f.inst) < need:
         push(f.inst, 0.0)
     var q = 0
     while q < f.qcount:
-        var o = q * 10
+        var o = q * 22
         f.inst[o] = f.qx[q]
         f.inst[o + 1] = f.qy[q]
         f.inst[o + 2] = f.qw[q]
@@ -172,7 +824,19 @@ dfn frame_instances(f: Frame) -> [Float]:
         f.inst[o + 6] = float(f.qb[q]) / 255.0
         f.inst[o + 7] = float(f.qa[q]) / 255.0
         f.inst[o + 8] = f.qradius[q]
-        f.inst[o + 9] = 0.0
+        f.inst[o + 9] = float(f.qmode[q])
+        f.inst[o + 10] = float(f.q2r[q]) / 255.0
+        f.inst[o + 11] = float(f.q2g[q]) / 255.0
+        f.inst[o + 12] = float(f.q2b[q]) / 255.0
+        f.inst[o + 13] = float(f.q2a[q]) / 255.0
+        f.inst[o + 14] = f.qborder[q]
+        f.inst[o + 15] = f.qblur[q]
+        f.inst[o + 16] = f.qangle[q]
+        f.inst[o + 17] = f.qclipr[q]
+        f.inst[o + 18] = f.qclipx[q]
+        f.inst[o + 19] = f.qclipy[q]
+        f.inst[o + 20] = f.qclipw[q]
+        f.inst[o + 21] = f.qcliph[q]
         q = q + 1
     return f.inst
 
@@ -361,14 +1025,333 @@ dfn _inside_rounded(px: Float, py: Float, x: Float, y: Float, w: Float, h: Float
     var dy = py - cy
     return dx * dx + dy * dy <= radius * radius
 
-dfn rasterize(f: Frame, width: Int, height: Int, bg: Int) -> [Int]:
-    var px = make_array(width * height, color_pack(bg))
-    var q = 0
-    while q < f.qcount:
-        var x0 = int(f.qx[q])
-        var y0 = int(f.qy[q])
-        var x1 = int(f.qx[q] + f.qw[q])
-        var y1 = int(f.qy[q] + f.qh[q])
+// Rounded-rect SDF (negative inside) for a box centred at
+// (cx, cy) with half-size (hw, hh); the rasterizer's mode 8
+// evaluates the same field the GPU lit-card shader does.
+dfn _sdf_rounded(px: Float, py: Float, cx: Float, cy: Float, hw: Float, hh: Float, radius: Float) -> Float:
+    var qx = px - cx
+    if qx < 0.0:
+        qx = 0.0 - qx
+    qx = qx - (hw - radius)
+    var qy = py - cy
+    if qy < 0.0:
+        qy = 0.0 - qy
+    qy = qy - (hh - radius)
+    var ox = qx
+    if ox < 0.0:
+        ox = 0.0
+    var oy = qy
+    if oy < 0.0:
+        oy = 0.0
+    var inner = qx
+    if qy > inner:
+        inner = qy
+    if inner > 0.0:
+        inner = 0.0
+    return sqrt(ox * ox + oy * oy) + inner - radius
+
+dfn _clamp01(v: Float) -> Float:
+    if v < 0.0:
+        return 0.0
+    if v > 1.0:
+        return 1.0
+    return v
+
+dfn _smooth01(v: Float) -> Float:
+    var t = _clamp01(v)
+    return t * t * (3.0 - 2.0 * t)
+
+// fwidth() of a rounded-rect SDF at a pixel centre, by finite
+// differences: |dSDF/dx| + |dSDF/dy| over 1px, the same ramp
+// width the GPU lanes divide by. Guarded against zero far
+// from the edge, where coverage clamps regardless.
+dfn _sdf_aa(px: Float, py: Float, cx: Float, cy: Float, hw: Float, hh: Float, radius: Float) -> Float:
+    var gx = _sdf_rounded(px + 0.5, py, cx, cy, hw, hh, radius) - _sdf_rounded(px - 0.5, py, cx, cy, hw, hh, radius)
+    var gy = _sdf_rounded(px, py + 0.5, cx, cy, hw, hh, radius) - _sdf_rounded(px, py - 0.5, cx, cy, hw, hh, radius)
+    if gx < 0.0:
+        gx = 0.0 - gx
+    if gy < 0.0:
+        gy = 0.0 - gy
+    var aa = gx + gy
+    if aa < 0.0001:
+        aa = 0.0001
+    return aa
+
+dfn _pack_argb(r: Float, g: Float, b: Float, a: Float) -> Int:
+    var ri = int(_clamp01(r) * 255.0 + 0.5)
+    var gi = int(_clamp01(g) * 255.0 + 0.5)
+    var bi = int(_clamp01(b) * 255.0 + 0.5)
+    var ai = int(_clamp01(a) * 255.0 + 0.5)
+    return (ai << 24) | (ri << 16) | (gi << 8) | bi
+
+// Bayer 4x4 threshold for integer cell coords (mode 11),
+// table as arithmetic so the rasterizer allocates nothing
+// per pixel.
+dfn _bayer4(cx: Int, cy: Int) -> Float:
+    var bx = cx % 4
+    if bx < 0:
+        bx = bx + 4
+    var by = cy % 4
+    if by < 0:
+        by = by + 4
+    var v = 0
+    if by == 0:
+        if bx == 1:
+            v = 8
+        if bx == 2:
+            v = 2
+        if bx == 3:
+            v = 10
+    if by == 1:
+        v = 12
+        if bx == 1:
+            v = 4
+        if bx == 2:
+            v = 14
+        if bx == 3:
+            v = 6
+    if by == 2:
+        v = 3
+        if bx == 1:
+            v = 11
+        if bx == 2:
+            v = 1
+        if bx == 3:
+            v = 9
+    if by == 3:
+        v = 15
+        if bx == 1:
+            v = 7
+        if bx == 2:
+            v = 13
+        if bx == 3:
+            v = 5
+    return (float(v) + 0.5) / 16.0
+
+// Software pixel for quad modes 9-14 (phase 20), mirroring
+// the GPU formulas in byte space like the other software
+// modes. (pcx, pcy) is the pixel centre in frame coords.
+// Returns packed ARGB; the caller folds clip/edge coverage
+// into the alpha byte afterwards.
+dfn _fx_pixel(f: Frame, q: Int, pcx: Float, pcy: Float) -> Int:
+    var mode = f.qmode[q]
+    var hw = f.qw[q] * 0.5
+    var hh = f.qh[q] * 0.5
+    var lx = pcx - (f.qx[q] + hw)
+    var ly = pcy - (f.qy[q] + hh)
+    var r1 = float(f.qr[q]) / 255.0
+    var g1 = float(f.qg[q]) / 255.0
+    var b1 = float(f.qb[q]) / 255.0
+    var a1 = float(f.qa[q]) / 255.0
+    var r2 = float(f.q2r[q]) / 255.0
+    var g2 = float(f.q2g[q]) / 255.0
+    var b2 = float(f.q2b[q]) / 255.0
+    if mode == 9:
+        // Cast shadow: sphere-trace the caster SDF toward
+        // the light, same estimator as the shader.
+        var reach = fclamp(float(f.q2r[q]) / 255.0 * 512.0, 1.0, 512.0)
+        var chw = hw - reach
+        if chw < 0.5:
+            chw = 0.5
+        var chh = hh - reach
+        if chh < 0.5:
+            chh = 0.5
+        var crad = f.qradius[q]
+        var crad_max = chw
+        if chh < crad_max:
+            crad_max = chh
+        if crad > crad_max:
+            crad = crad_max
+        if crad < 0.0:
+            crad = 0.0
+        var dc = _sdf_rounded(lx, ly, 0.0, 0.0, chw, chh, crad)
+        var tx = f.qborder[q] - lx
+        var ty = f.qblur[q] - ly
+        var dist = sqrt(tx * tx + ty * ty)
+        var rdx = 0.0
+        var rdy = 0.0
+        if dist > 0.001:
+            rdx = tx / dist
+            rdy = ty / dist
+        var kk = fclamp(f.qangle[q], 1.0, 64.0)
+        var vis = 1.0
+        var t = 1.0
+        var i = 0
+        while i < 24:
+            if t >= dist or vis < 0.002:
+                i = 24
+            else:
+                var h = _sdf_rounded(lx + rdx * t, ly + rdy * t, 0.0, 0.0, chw, chh, crad)
+                var cand = kk * h / t
+                if cand < vis:
+                    vis = cand
+                var step = h
+                if step < 2.0:
+                    step = 2.0
+                if step > 32.0:
+                    step = 32.0
+                t = t + step
+                i = i + 1
+        vis = _clamp01(vis)
+        var mask = _smooth01((dc + 2.0) / 4.0)
+        var overx = lx
+        if overx < 0.0:
+            overx = 0.0 - overx
+        overx = overx - chw
+        var overy = ly
+        if overy < 0.0:
+            overy = 0.0 - overy
+        overy = overy - chh
+        var over = overx
+        if overy > over:
+            over = overy
+        var fade = _smooth01((reach - over) / (reach * 0.45))
+        return _pack_argb(r1, g1, b1, a1 * (1.0 - vis) * mask * fade)
+    var hws = hw
+    if hws < 1.0:
+        hws = 1.0
+    var hhs = hh
+    if hhs < 1.0:
+        hhs = 1.0
+    var uvx = lx / (hws * 2.0) + 0.5
+    var uvy = ly / (hhs * 2.0) + 0.5
+    if mode == 10:
+        var tt = _clamp01(uvy)
+        var hv = sin((lx + hw) * 127.1 + (ly + hh) * 311.7 + f.qblur[q] * 17.0) * 43758.5453
+        var grain = hv - float(int(hv))
+        if grain < 0.0:
+            grain = grain + 1.0
+        grain = (grain - 0.5) * fclamp(f.qborder[q], 0.0, 1.0)
+        return _pack_argb(r1 + (r2 - r1) * tt + grain, g1 + (g2 - g1) * tt + grain, b1 + (b2 - b1) * tt + grain, a1)
+    if mode == 11:
+        var cell_px = fclamp(f.qborder[q], 1.0, 16.0)
+        var cx = int((lx + hw) / cell_px) + int(f.qblur[q])
+        var cy = int((ly + hh) / cell_px) + int(f.qblur[q])
+        var pick = 0.0
+        if _clamp01(uvy) >= _bayer4(cx, cy):
+            pick = 1.0
+        return _pack_argb(r1 + (r2 - r1) * pick, g1 + (g2 - g1) * pick, b1 + (b2 - b1) * pick, a1)
+    if mode == 12:
+        var aspect = fclamp(hws / hhs, 0.25, 4.0)
+        var acc_r = 0.0
+        var acc_g = 0.0
+        var acc_b = 0.0
+        var wsum = 0.0
+        var i2 = 0
+        while i2 < 4:
+            var fi = float(i2)
+            var base_x = 0.22
+            if i2 % 2 == 1:
+                base_x = 0.78
+            var base_y = 0.22
+            if i2 >= 2:
+                base_y = 0.78
+            var pos_x = base_x + 0.16 * sin(f.qborder[q] * 3.1 + fi * 2.39 + f.qblur[q])
+            var pos_y = base_y + 0.16 * cos(f.qborder[q] * 2.3 + fi * 1.71 + f.qblur[q] * 0.8)
+            var dvx = (uvx - pos_x) * aspect
+            var dvy = uvy - pos_y
+            var wgt = exp(0.0 - (dvx * dvx + dvy * dvy) * 5.0)
+            var cr = r1
+            var cg = g1
+            var cb = b1
+            if i2 == 1:
+                cr = r2
+                cg = g2
+                cb = b2
+            if i2 == 2:
+                cr = b1
+                cg = r1
+                cb = g1
+            if i2 == 3:
+                cr = g2
+                cg = b2
+                cb = r2
+            acc_r = acc_r + cr * wgt
+            acc_g = acc_g + cg * wgt
+            acc_b = acc_b + cb * wgt
+            wsum = wsum + wgt
+            i2 = i2 + 1
+        if wsum < 0.0001:
+            wsum = 0.0001
+        return _pack_argb(acc_r / wsum, acc_g / wsum, acc_b / wsum, a1)
+    if mode == 13:
+        var min_half = hw
+        if hh < min_half:
+            min_half = hh
+        if min_half < 1.0:
+            min_half = 1.0
+        var rr = sqrt(lx * lx + ly * ly) / min_half
+        var fall = exp(0.0 - fclamp(f.qborder[q], 0.1, 16.0) * rr * rr)
+        var edge = _clamp01((1.0 - rr) / 0.25)
+        fall = fall * edge * edge * (3.0 - 2.0 * edge)
+        var mix_t = _smooth01(rr / 0.4)
+        var alpha = a1 * fall * fclamp(f.qblur[q], 0.0, 4.0)
+        return _pack_argb(r2 + (r1 - r2) * mix_t, g2 + (g1 - g2) * mix_t, b2 + (b1 - b2) * mix_t, alpha)
+    // Mode 14 fluted glass.
+    var tt2 = _clamp01(uvy)
+    var rib_w = fclamp(f.qborder[q], 2.0, 128.0)
+    var strength = fclamp(f.qblur[q], 0.0, 1.0)
+    var phase_f = (lx + hw) / rib_w
+    var phase = phase_f - float(int(phase_f))
+    var rib = sin(phase * 6.2831853)
+    var hi = rib
+    if hi < 0.0:
+        hi = 0.0
+    var lo = 0.0 - rib
+    if lo < 0.0:
+        lo = 0.0
+    var shade = (1.0 + strength * 0.30 * rib) * (1.0 - strength * 0.25 * pow(lo, 4.0))
+    var spec = strength * 0.18 * pow(hi, 8.0)
+    return _pack_argb((r1 + (r2 - r1) * tt2) * shade + spec, (g1 + (g2 - g1) * tt2) * shade + spec, (b1 + (b2 - b1) * tt2) * shade + spec, a1)
+
+// One channel of the mode 1/5 border-over-fill composite
+// (phase 28), byte-space equivalent of the GPU premultiplied
+// linear composite: t = border_alpha * ring (ba), fa = fill
+// alpha, comp_a = t + fa * (1 - t). The premultiplied
+// channel bord*t + fill*fa*(1-t) is unpremultiplied by
+// comp_a for the byte tail (_blend). The old per-channel
+// mix interpolated alpha too, so a translucent border
+// replaced the opaque fill and the backdrop showed through
+// as a dark fringe. Scalar in/out: no per-pixel allocation.
+dfn _border_chan(fill_c: Int, bord_c: Int, fa: Float, t: Float, comp_a: Float) -> Int:
+    if comp_a <= 0.0:
+        return 0
+    var premul = float(bord_c) * t + float(fill_c) * fa * (1.0 - t)
+    var v = int(premul / comp_a + 0.5)
+    if v < 0:
+        return 0
+    if v > 255:
+        return 255
+    return v
+
+// Draw quads[q_from..q_to] into an existing packed-ARGB buffer
+// (clamped to the lane). The rasterizer draws no glyphs, so a
+// segmented headless present interleaves this with the host's
+// text range draw per segment boundary:
+//   rasterize_quads_range(f, px, w, h, q_prev, q_end)
+//   text_draw_frame_range(host, f, px, w, h, c, g_prev, g_end)
+//   ... remainder ..., then rasterize_tris last, as rasterize
+// does. With no segment marks rasterize is unchanged.
+dfn rasterize_quads_range(f: Frame, px: [Int], width: Int, height: Int, q_from: Int, q_to: Int) -> Unit:
+    var q = q_from
+    if q < 0:
+        q = 0
+    var q_end = q_to
+    if q_end > f.qcount:
+        q_end = f.qcount
+    while q < q_end:
+        // Scan 1px past the rect so the AA coverage fringe
+        // rasterizes, like the GPU vertex expansion. Mode 3
+        // (shadow, rect already blur-expanded, half-alpha
+        // approximation) and mode 8 (lit card, rect already
+        // pad-expanded) keep their exact scan rect.
+        var scan_pad = 1
+        if f.qmode[q] == 3 or f.qmode[q] == 8 or f.qmode[q] == 9:
+            scan_pad = 0
+        var x0 = int(f.qx[q]) - scan_pad
+        var y0 = int(f.qy[q]) - scan_pad
+        var x1 = int(f.qx[q] + f.qw[q]) + scan_pad
+        var y1 = int(f.qy[q] + f.qh[q]) + scan_pad
         if x0 < 0:
             x0 = 0
         if y0 < 0:
@@ -377,16 +1360,454 @@ dfn rasterize(f: Frame, width: Int, height: Int, bg: Int) -> [Int]:
             x1 = width
         if y1 > height:
             y1 = height
+        // Respect the per-instance clip, like the GPU lanes:
+        // clamp the scan rect to the clip plus its AA fringe
+        // (the SDF coverage test is in the inner loop).
+        if f.qclipw[q] > 0.0 and f.qcliph[q] > 0.0:
+            var cx0 = int(f.qclipx[q]) - 1
+            var cy0 = int(f.qclipy[q]) - 1
+            var cx1 = int(f.qclipx[q] + f.qclipw[q]) + 1
+            var cy1 = int(f.qclipy[q] + f.qcliph[q]) + 1
+            if x0 < cx0:
+                x0 = cx0
+            if y0 < cy0:
+                y0 = cy0
+            if x1 > cx1:
+                x1 = cx1
+            if y1 > cy1:
+                y1 = cy1
         var yy = y0
         while yy < y1:
             var xx = x0
             while xx < x1:
-                if _inside_rounded(float(xx) + 0.5, float(yy) + 0.5, f.qx[q], f.qy[q], f.qw[q], f.qh[q], f.qradius[q]):
+                var pcx = float(xx) + 0.5
+                var pcy = float(yy) + 0.5
+                // Linear SDF coverage, mirroring the GPU quad
+                // lane: clip coverage (rounded radius in
+                // qclipr) times quad coverage, both
+                // clamp01(0.5 - d / fwidth(d)). Integer-aligned
+                // edges are unchanged (centres 0.5px from the
+                // edge give cov 1 inside, 0 outside); fractional
+                // edges and rounded corners blend.
+                var clip_cov = 1.0
+                if f.qclipw[q] > 0.0 and f.qcliph[q] > 0.0:
+                    var clipr = f.qclipr[q]
+                    var clipr_max = f.qclipw[q] * 0.5
+                    if f.qcliph[q] * 0.5 < clipr_max:
+                        clipr_max = f.qcliph[q] * 0.5
+                    if clipr > clipr_max:
+                        clipr = clipr_max
+                    if clipr < 0.0:
+                        clipr = 0.0
+                    var clip_cx = f.qclipx[q] + f.qclipw[q] * 0.5
+                    var clip_cy = f.qclipy[q] + f.qcliph[q] * 0.5
+                    var cd = _sdf_rounded(pcx, pcy, clip_cx, clip_cy, f.qclipw[q] * 0.5, f.qcliph[q] * 0.5, clipr)
+                    clip_cov = _clamp01(0.5 - cd / _sdf_aa(pcx, pcy, clip_cx, clip_cy, f.qclipw[q] * 0.5, f.qcliph[q] * 0.5, clipr))
+                var qd = 0.0
+                var qaa = 1.0
+                var cov = 1.0
+                var gate = false
+                if f.qmode[q] == 8 or f.qmode[q] == 9:
+                    // Modes 8/9 shade the whole expanded rect
+                    // (the card SDF inside decides face vs
+                    // shadow/glow), so it skips the quad gate;
+                    // its own card coverage is computed below.
+                    gate = true
+                else:
+                    if f.qmode[q] == 3:
+                        gate = _inside_rounded(pcx, pcy, f.qx[q], f.qy[q], f.qw[q], f.qh[q], f.qradius[q])
+                    else:
+                        var qcx = f.qx[q] + f.qw[q] * 0.5
+                        var qcy = f.qy[q] + f.qh[q] * 0.5
+                        qd = _sdf_rounded(pcx, pcy, qcx, qcy, f.qw[q] * 0.5, f.qh[q] * 0.5, f.qradius[q])
+                        qaa = _sdf_aa(pcx, pcy, qcx, qcy, f.qw[q] * 0.5, f.qh[q] * 0.5, f.qradius[q])
+                        cov = _clamp01(0.5 - qd / qaa)
+                        gate = cov > 0.0
+                if gate and clip_cov > 0.0:
                     var idx = yy * width + xx
-                    px[idx] = _blend(px[idx], f.qr[q], f.qg[q], f.qb[q], f.qa[q])
+                    var r = f.qr[q]
+                    var g = f.qg[q]
+                    var b = f.qb[q]
+                    var a = f.qa[q]
+                    // Software approximation of the GPU modes:
+                    // border ring by linear SDF ring factor,
+                    // gradient by vertical lerp, shadow as a
+                    // half-alpha fill (no falloff).
+                    if f.qmode[q] == 1:
+                        var bw = f.qborder[q]
+                        if bw < 0.0:
+                            bw = 0.0
+                        var ring = _clamp01(0.5 + (qd + bw) / qaa)
+                        var fa1 = float(f.qa[q]) / 255.0
+                        var t1 = float(f.q2a[q]) / 255.0 * ring
+                        var comp_a1 = t1 + fa1 * (1.0 - t1)
+                        r = _border_chan(f.qr[q], f.q2r[q], fa1, t1, comp_a1)
+                        g = _border_chan(f.qg[q], f.q2g[q], fa1, t1, comp_a1)
+                        b = _border_chan(f.qb[q], f.q2b[q], fa1, t1, comp_a1)
+                        a = int(comp_a1 * 255.0 + 0.5)
+                    if f.qmode[q] == 2:
+                        var t = (float(yy) + 0.5 - f.qy[q]) / f.qh[q]
+                        if t < 0.0:
+                            t = 0.0
+                        if t > 1.0:
+                            t = 1.0
+                        r = int(float(r) + (float(f.q2r[q]) - float(r)) * t)
+                        g = int(float(g) + (float(f.q2g[q]) - float(g)) * t)
+                        b = int(float(b) + (float(f.q2b[q]) - float(b)) * t)
+                        a = int(float(a) + (float(f.q2a[q]) - float(a)) * t)
+                    if f.qmode[q] == 3:
+                        a = a / 2
+                    if f.qmode[q] == 4:
+                        // Radial lerp by distance over the
+                        // half-diagonal, like the GPU lane.
+                        var dx = float(xx) + 0.5 - (f.qx[q] + f.qw[q] / 2.0)
+                        var dy = float(yy) + 0.5 - (f.qy[q] + f.qh[q] / 2.0)
+                        var hw = f.qw[q] / 2.0
+                        var hh = f.qh[q] / 2.0
+                        var diag = hw * hw + hh * hh
+                        var t4 = 0.0
+                        if diag > 0.0:
+                            t4 = (dx * dx + dy * dy) / diag
+                        if t4 > 1.0:
+                            t4 = 1.0
+                        // Squared-distance lerp approximates the
+                        // shader's linear-distance ramp.
+                        r = int(float(r) + (float(f.q2r[q]) - float(r)) * t4)
+                        g = int(float(g) + (float(f.q2g[q]) - float(g)) * t4)
+                        b = int(float(b) + (float(f.q2b[q]) - float(b)) * t4)
+                        a = int(float(a) + (float(f.q2a[q]) - float(a)) * t4)
+                    if f.qmode[q] == 5:
+                        // Dashed ring: linear SDF ring factor
+                        // times the 12px dash test along the
+                        // nearest edge, like the GPU lane.
+                        var bw5 = f.qborder[q]
+                        if bw5 < 0.0:
+                            bw5 = 0.0
+                        var ring5 = _clamp01(0.5 + (qd + bw5) / qaa)
+                        var lx = pcx - (f.qx[q] + f.qw[q] * 0.5)
+                        var ly = pcy - (f.qy[q] + f.qh[q] * 0.5)
+                        var along = lx
+                        var ratio_x = lx
+                        if ratio_x < 0.0:
+                            ratio_x = 0.0 - ratio_x
+                        var ratio_y = ly
+                        if ratio_y < 0.0:
+                            ratio_y = 0.0 - ratio_y
+                        if ratio_x / (f.qw[q] * 0.5) > ratio_y / (f.qh[q] * 0.5):
+                            along = ly
+                        var phase = along - 12.0 * float(int(along / 12.0))
+                        if along < 0.0:
+                            phase = phase + 12.0
+                        var dash = 0.0
+                        if phase <= 7.0:
+                            dash = 1.0
+                        var ring_dash = ring5 * dash
+                        var fa5 = float(f.qa[q]) / 255.0
+                        var t5 = float(f.q2a[q]) / 255.0 * ring_dash
+                        var comp_a5 = t5 + fa5 * (1.0 - t5)
+                        r = _border_chan(f.qr[q], f.q2r[q], fa5, t5, comp_a5)
+                        g = _border_chan(f.qg[q], f.q2g[q], fa5, t5, comp_a5)
+                        b = _border_chan(f.qb[q], f.q2b[q], fa5, t5, comp_a5)
+                        a = int(comp_a5 * 255.0 + 0.5)
+                    if f.qmode[q] == 6:
+                        // Liquid metal: same warped-sine flow as
+                        // the GPU lane (seed in the border slot),
+                        // evaluated per pixel; the rim term uses
+                        // distance to the nearest rect edge in
+                        // place of the SDF. Edge AA comes from
+                        // the shared quad coverage below.
+                        var mhw = f.qw[q] / 2.0
+                        var mhh = f.qh[q] / 2.0
+                        if mhw < 1.0:
+                            mhw = 1.0
+                        if mhh < 1.0:
+                            mhh = 1.0
+                        var mux = (float(xx) + 0.5 - (f.qx[q] + f.qw[q] / 2.0)) / mhw
+                        var muy = (float(yy) + 0.5 - (f.qy[q] + f.qh[q] / 2.0)) / mhh
+                        var mph = f.qborder[q] * 1.6180339
+                        var mwarp = sin(muy * 2.1 + mph * 1.7 + sin(mux * 1.6 - mph) * 1.3) + 0.6 * sin(mux * 3.7 - muy * 1.9 + mph * 2.3)
+                        var mflow = mux * 0.85 + muy * 1.35 + mwarp * 0.55 + mph
+                        var mlum = 0.5 + 0.5 * sin(mflow * 5.0265482)
+                        var mfine = sin(mflow * 14.765485 + mwarp * 2.0)
+                        var mspec = pow(mlum, 6.0)
+                        var mt = (mlum - 0.05) / 0.7
+                        if mt < 0.0:
+                            mt = 0.0
+                        if mt > 1.0:
+                            mt = 1.0
+                        var msmooth = mt * mt * (3.0 - 2.0 * mt)
+                        var medge = float(xx) + 0.5 - f.qx[q]
+                        var medge_r = f.qx[q] + f.qw[q] - (float(xx) + 0.5)
+                        var medge_t = float(yy) + 0.5 - f.qy[q]
+                        var medge_b = f.qy[q] + f.qh[q] - (float(yy) + 0.5)
+                        if medge_r < medge:
+                            medge = medge_r
+                        if medge_t < medge:
+                            medge = medge_t
+                        if medge_b < medge:
+                            medge = medge_b
+                        var mrim_t = 1.0 - medge / 10.0
+                        if mrim_t < 0.0:
+                            mrim_t = 0.0
+                        if mrim_t > 1.0:
+                            mrim_t = 1.0
+                        var mrim = mrim_t * mrim_t
+                        var msheen = (0.96 + 0.07 * mfine) * (0.92 + 0.08 * (0.5 - 0.5 * muy))
+                        var mhot = pow(mspec, 3.0) * 0.35
+                        var mr = (float(f.qr[q]) * (0.28 + 0.87 * msmooth) * msheen)
+                        var mg = (float(f.qg[q]) * (0.28 + 0.87 * msmooth) * msheen)
+                        var mb = (float(f.qb[q]) * (0.28 + 0.87 * msmooth) * msheen)
+                        mr = mr + (float(f.q2r[q]) - mr) * (mspec * 0.85) + float(f.q2r[q]) * mhot
+                        mg = mg + (float(f.q2g[q]) - mg) * (mspec * 0.85) + float(f.q2g[q]) * mhot
+                        mb = mb + (float(f.q2b[q]) - mb) * (mspec * 0.85) + float(f.q2b[q]) * mhot
+                        mr = mr + (float(f.q2r[q]) - mr) * (mrim * 0.25)
+                        mg = mg + (float(f.q2g[q]) - mg) * (mrim * 0.25)
+                        mb = mb + (float(f.q2b[q]) - mb) * (mrim * 0.25)
+                        if mr < 0.0:
+                            mr = 0.0
+                        if mr > 255.0:
+                            mr = 255.0
+                        if mg < 0.0:
+                            mg = 0.0
+                        if mg > 255.0:
+                            mg = 255.0
+                        if mb < 0.0:
+                            mb = 0.0
+                        if mb > 255.0:
+                            mb = 255.0
+                        r = int(mr)
+                        g = int(mg)
+                        b = int(mb)
+                    if f.qmode[q] == 8:
+                        // Lit card: the GPU mode-8 math per
+                        // pixel (linear 1px coverage ramp,
+                        // byte-space blend like the other
+                        // software modes). Light offset rides
+                        // qborder/qblur, elevation qangle,
+                        // intensity the color2 alpha byte.
+                        var lelev = fclamp(f.qangle[q], 0.0, 64.0)
+                        var lpad = 24.0 + lelev * 6.0
+                        var lhw = f.qw[q] / 2.0 - lpad
+                        if lhw < 0.5:
+                            lhw = 0.5
+                        var lhh = f.qh[q] / 2.0 - lpad
+                        if lhh < 0.5:
+                            lhh = 0.5
+                        var lrad = f.qradius[q]
+                        var lrad_max = lhw
+                        if lhh < lrad_max:
+                            lrad_max = lhh
+                        if lrad > lrad_max:
+                            lrad = lrad_max
+                        if lrad < 0.0:
+                            lrad = 0.0
+                        var lcx = f.qx[q] + f.qw[q] / 2.0
+                        var lcy = f.qy[q] + f.qh[q] / 2.0
+                        var lpx = float(xx) + 0.5 - lcx
+                        var lpy = float(yy) + 0.5 - lcy
+                        var ldc = _sdf_rounded(lpx, lpy, 0.0, 0.0, lhw, lhh, lrad)
+                        var lcov = _clamp01(0.5 - ldc / _sdf_aa(lpx, lpy, 0.0, 0.0, lhw, lhh, lrad))
+                        var llx = f.qborder[q]
+                        var lly = f.qblur[q]
+                        var ltx = llx - lpx
+                        var lty = lly - lpy
+                        var ldist = sqrt(ltx * ltx + lty * lty)
+                        var ldirx = 0.0
+                        var ldiry = 0.0
+                        if ldist > 0.001:
+                            ldirx = ltx / ldist
+                            ldiry = lty / ldist
+                        // Multiplications, not divisions by
+                        // literals: linten / (1 + (ldist / 300)^2)
+                        // clobbers linten to 300 on compiler
+                        // 0.3.1 (measured in this function).
+                        var lq2a = f.q2a[q]
+                        var linten = fclamp(float(lq2a) * 0.0078431373, 0.0, 2.0)
+                        var ldn = ldist * 0.0033333333
+                        var latten = linten / (1.0 + ldn * ldn)
+                        var llr = float(f.q2r[q]) / 255.0
+                        var llg = float(f.q2g[q]) / 255.0
+                        var llb = float(f.q2b[q]) / 255.0
+                        var lplen = sqrt(lpx * lpx + lpy * lpy)
+                        var lpdirx = 0.0
+                        var lpdiry = 0.0
+                        if lplen > 0.001:
+                            lpdirx = lpx / lplen
+                            lpdiry = lpy / lplen
+                        var ltoward = _clamp01(0.5 + 0.5 * (lpdirx * ldirx + lpdiry * ldiry))
+                        var lface_wash = latten * 0.12 * exp(0.0 - ldist / 260.0) * ltoward
+                        var lfr = float(f.qr[q]) / 255.0 + llr * latten * 0.05 * ltoward + llr * lface_wash
+                        var lfg = float(f.qg[q]) / 255.0 + llg * latten * 0.05 * ltoward + llg * lface_wash
+                        var lfb = float(f.qb[q]) / 255.0 + llb * latten * 0.05 * ltoward + llb * lface_wash
+                        var lrim = _smooth01((ldc + 6.0) / 6.0)
+                        var lenx = lpx / fmax(lhw, 1.0)
+                        var leny = lpy / fmax(lhh, 1.0)
+                        var lenl = sqrt(lenx * lenx + leny * leny)
+                        var lnx = 0.0
+                        var lny = 0.0
+                        if lenl > 0.001:
+                            lnx = lenx / lenl
+                            lny = leny / lenl
+                        var lndotl = lnx * ldirx + lny * ldiry
+                        var lhi = lndotl
+                        if lhi < 0.0:
+                            lhi = 0.0
+                        var lhi_pow = pow(lhi, 1.5)
+                        lfr = lfr + llr * lrim * lhi_pow * fmin(latten, 1.0) * 0.75
+                        lfg = lfg + llg * lrim * lhi_pow * fmin(latten, 1.0) * 0.75
+                        lfb = lfb + llb * lrim * lhi_pow * fmin(latten, 1.0) * 0.75
+                        var ledge = exp(ldc / 28.0) * lhi * fmin(latten, 1.0) * 0.18
+                        lfr = lfr + llr * ledge
+                        lfg = lfg + llg * ledge
+                        lfb = lfb + llb * ledge
+                        var llo = 0.0 - lndotl
+                        if llo < 0.0:
+                            llo = 0.0
+                        var ldarken = 1.0 - lrim * llo * 0.30 * fmin(linten, 1.0)
+                        lfr = _clamp01(lfr * ldarken)
+                        lfg = _clamp01(lfg * ldarken)
+                        lfb = _clamp01(lfb * ldarken)
+                        var lllen = sqrt(llx * llx + lly * lly)
+                        var lldx = 0.0
+                        var lldy = 0.0
+                        if lllen > 0.001:
+                            lldx = llx / lllen
+                            lldy = lly / lllen
+                        var lsox = 0.0 - lldx * lelev * 1.4
+                        var lsoy = 0.0 - lldy * lelev * 1.4 + lelev * 0.9
+                        var lsd = _sdf_rounded(lpx - lsox, lpy - lsoy, 0.0, 0.0, lhw, lhh, lrad)
+                        var lsblur = fmax(lelev * 3.2, 0.001)
+                        var lst = _smooth01(0.5 - lsd / (2.0 * lsblur))
+                        var lshadow = lst * 0.20 * fclamp(linten, 0.0, 1.0)
+                        var ldc_out = ldc
+                        if ldc_out < 0.0:
+                            ldc_out = 0.0
+                        var lglow = latten * 0.08 * exp(0.0 - ldc_out / 48.0) + linten * 0.30 * exp(0.0 - ldist / 38.0)
+                        var lout_a = _clamp01(lshadow + lglow)
+                        var lglow_frac = _clamp01(lglow / fmax(lout_a, 0.0001))
+                        var lface_a = float(f.qa[q]) / 255.0
+                        var lfinal_a = lout_a + (lface_a - lout_a) * lcov
+                        var lden = fmax(lfinal_a, 0.0001)
+                        var lrr = _clamp01((llr * lglow_frac * lout_a * (1.0 - lcov) + lfr * lface_a * lcov) / lden)
+                        var lrg = _clamp01((llg * lglow_frac * lout_a * (1.0 - lcov) + lfg * lface_a * lcov) / lden)
+                        var lrb = _clamp01((llb * lglow_frac * lout_a * (1.0 - lcov) + lfb * lface_a * lcov) / lden)
+                        r = int(lrr * 255.0 + 0.5)
+                        g = int(lrg * 255.0 + 0.5)
+                        b = int(lrb * 255.0 + 0.5)
+                        a = int(lfinal_a * 255.0 + 0.5)
+                    if f.qmode[q] >= 9 and f.qmode[q] <= 14:
+                        var fx_packed = _fx_pixel(f, q, pcx, pcy)
+                        r = (fx_packed >> 16) & 255
+                        g = (fx_packed >> 8) & 255
+                        b = fx_packed & 255
+                        a = (fx_packed >> 24) & 255
+                    var total_cov = clip_cov
+                    if f.qmode[q] != 8 and f.qmode[q] != 9 and f.qmode[q] != 3:
+                        total_cov = total_cov * cov
+                    a = int(float(a) * total_cov + 0.5)
+                    px[idx] = _blend(px[idx], r, g, b, a)
                 xx = xx + 1
             yy = yy + 1
         q = q + 1
+
+// Triangle lane: barycentric fill per triangle with analytic
+// AA, mirroring the GPU lane. Vertices arrive producer-
+// expanded with signed edge distances (frame_tri /
+// tri_lane_expand); barycentric interpolation of those
+// distances is exact, and coverage is the linear ramp
+// clamp01(0.5 + dmin). The GPU divides dmin by fwidth(dmin)
+// (ramp width |nx| + |ny| on diagonals); the rasterizer uses
+// the true perpendicular 1px ramp, so diagonal edges differ
+// slightly from the GPU, like the other software modes'
+// byte-space blending. Clip rect honoured with the same
+// linear SDF coverage. Not segmented: drawn after all quads
+// (and, in a segmented headless present, after all text), as
+// before.
+dfn rasterize_tris(f: Frame, px: [Int], width: Int, height: Int) -> Unit:
+    var stride = TRI_LANE_STRIDE_FLOATS
+    var ti = 0
+    while ti + 2 < f.tricount:
+        var ax = f.tris[ti * stride]
+        var ay = f.tris[ti * stride + 1]
+        var bx = f.tris[(ti + 1) * stride]
+        var by = f.tris[(ti + 1) * stride + 1]
+        var cx2 = f.tris[(ti + 2) * stride]
+        var cy2 = f.tris[(ti + 2) * stride + 1]
+        var tr = int(f.tris[ti * stride + 2] * 255.0 + 0.5)
+        var tg = int(f.tris[ti * stride + 3] * 255.0 + 0.5)
+        var tb = int(f.tris[ti * stride + 4] * 255.0 + 0.5)
+        var ta = int(f.tris[ti * stride + 5] * 255.0 + 0.5)
+        var clipx = f.tris[ti * stride + 6]
+        var clipy = f.tris[ti * stride + 7]
+        var clipw = f.tris[ti * stride + 8]
+        var cliph = f.tris[ti * stride + 9]
+        var minx = ax
+        if bx < minx:
+            minx = bx
+        if cx2 < minx:
+            minx = cx2
+        var maxx = ax
+        if bx > maxx:
+            maxx = bx
+        if cx2 > maxx:
+            maxx = cx2
+        var miny = ay
+        if by < miny:
+            miny = by
+        if cy2 < miny:
+            miny = cy2
+        var maxy = ay
+        if by > maxy:
+            maxy = by
+        if cy2 > maxy:
+            maxy = cy2
+        var x0 = int(minx) - 1
+        var y0 = int(miny) - 1
+        var x1 = int(maxx) + 2
+        var y1 = int(maxy) + 2
+        if x0 < 0:
+            x0 = 0
+        if y0 < 0:
+            y0 = 0
+        if x1 > width:
+            x1 = width
+        if y1 > height:
+            y1 = height
+        var den = (by - cy2) * (ax - cx2) + (cx2 - bx) * (ay - cy2)
+        var yy2 = y0
+        while yy2 < y1:
+            var xx2 = x0
+            while xx2 < x1:
+                var px2 = float(xx2) + 0.5
+                var py2 = float(yy2) + 0.5
+                var cov = 0.0
+                if den != 0.0:
+                    var wa = ((by - cy2) * (px2 - cx2) + (cx2 - bx) * (py2 - cy2)) / den
+                    var wb = ((cy2 - ay) * (px2 - cx2) + (ax - cx2) * (py2 - cy2)) / den
+                    var wc = 1.0 - wa - wb
+                    var d0 = wa * f.tris[ti * stride + 10] + wb * f.tris[(ti + 1) * stride + 10] + wc * f.tris[(ti + 2) * stride + 10]
+                    var d1 = wa * f.tris[ti * stride + 11] + wb * f.tris[(ti + 1) * stride + 11] + wc * f.tris[(ti + 2) * stride + 11]
+                    var d2 = wa * f.tris[ti * stride + 12] + wb * f.tris[(ti + 1) * stride + 12] + wc * f.tris[(ti + 2) * stride + 12]
+                    var dmin = d0
+                    if d1 < dmin:
+                        dmin = d1
+                    if d2 < dmin:
+                        dmin = d2
+                    cov = _clamp01(0.5 + dmin)
+                if cov > 0.0 and clipw > 0.0 and cliph > 0.0:
+                    var cd = _sdf_rounded(px2, py2, clipx + clipw * 0.5, clipy + cliph * 0.5, clipw * 0.5, cliph * 0.5, 0.0)
+                    cov = cov * _clamp01(0.5 - cd)
+                if cov > 0.0:
+                    var a2 = int(float(ta) * cov + 0.5)
+                    px[yy2 * width + xx2] = _blend(px[yy2 * width + xx2], tr, tg, tb, a2)
+                xx2 = xx2 + 1
+            yy2 = yy2 + 1
+        ti = ti + 3
+
+dfn rasterize(f: Frame, width: Int, height: Int, bg: Int) -> [Int]:
+    var px = make_array(width * height, color_pack(bg))
+    rasterize_quads_range(f, px, width, height, 0, f.qcount)
+    rasterize_tris(f, px, width, height)
     return px
 
 dfn raster_pixel(px: [Int], width: Int, x: Int, y: Int) -> Int:
