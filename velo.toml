@@ -8,6 +8,4 @@ license = "MIT OR Apache-2.0"
 velocodex = ">=0.3.1"
 
 [dependencies]
-# Local path dep while the phase 2 backend paint upgrade is
-# unpushed; revert to github:velocodex-dev/velo-gpu once it lands.
-velo-gpu = { path = "../velo-gpu" }
+velo-gpu = "github:velocodex-dev/velo-gpu"
