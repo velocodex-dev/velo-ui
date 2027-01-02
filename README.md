@@ -1,4 +1,4 @@
-# ui
+# UI BACKEND ENGINE (NOT A UI FRAMEWORK)
 
 Immediate-mode UI for Velocodex, in pure Velo. Declare a frame with
 text, buttons and toggles; a native host presents it in one call.
