@@ -136,9 +136,15 @@ struct Frame:
     seg_gends: [Int]
     seg_tends: [Int]
     segcount: Int
+    img_inst: [Float]
+    img_count: Int
+    img_pixels: [Int]
+    img_w: Int
+    img_h: Int
+    img_version: Int
 
 dfn frame_new() -> Frame:
-    return Frame(make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, ""), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), 0, 0, make_array(0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0, make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), 0, -1, -1, -1, make_array(0, 0.0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0)
+    return Frame(make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, ""), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), 0, 0, make_array(0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0, make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0.0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0.0), 0, -1, -1, -1, make_array(0, 0.0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0.0), 0, make_array(0, 0), 0, 0, 0)
 
 dfn frame_clear(f: Frame) -> Unit:
     f.qcount = 0
@@ -154,6 +160,7 @@ dfn frame_clear(f: Frame) -> Unit:
     f.glass_pending_glyph = -1
     f.tricount = 0
     f.segcount = 0
+    f.img_count = 0
 
 // Per-instance clip, captured by every quad (and text run)
 // declared while it is set. Clip w or h <= 0 means no clip.
@@ -1821,3 +1828,43 @@ dfn raster_count_not(px: [Int], packed: Int) -> Int:
             n = n + 1
         i = i + 1
     return n
+
+// Image lane: instances of one RGBA8 texture (an atlas the
+// caller packs), 16 floats each: rect, uv rect, tint, clip.
+// frame_image_texture sets the texture; version lets the
+// presenter skip re-upload when unchanged.
+dfn frame_image_texture(f: Frame, pixels: [Int], w: Int, h: Int, version: Int) -> Unit:
+    f.img_pixels = pixels
+    f.img_w = w
+    f.img_h = h
+    f.img_version = version
+    return
+
+dfn frame_image(f: Frame, x: Float, y: Float, w: Float, h: Float, u0: Float, v0: Float, u1: Float, v1: Float) -> Unit:
+    var base = f.img_count * 16
+    while len(f.img_inst) < base + 16:
+        push(f.img_inst, 0.0)
+    f.img_inst[base] = x
+    f.img_inst[base + 1] = y
+    f.img_inst[base + 2] = w
+    f.img_inst[base + 3] = h
+    f.img_inst[base + 4] = u0
+    f.img_inst[base + 5] = v0
+    f.img_inst[base + 6] = u1
+    f.img_inst[base + 7] = v1
+    f.img_inst[base + 8] = 1.0
+    f.img_inst[base + 9] = 1.0
+    f.img_inst[base + 10] = 1.0
+    f.img_inst[base + 11] = 1.0
+    f.img_inst[base + 12] = f.clip_x
+    f.img_inst[base + 13] = f.clip_y
+    f.img_inst[base + 14] = f.clip_w
+    f.img_inst[base + 15] = f.clip_h
+    f.img_count = f.img_count + 1
+    return
+
+dfn frame_image_instances(f: Frame) -> [Float]:
+    return f.img_inst
+
+dfn frame_image_count(f: Frame) -> Int:
+    return f.img_count

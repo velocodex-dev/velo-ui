@@ -1685,6 +1685,15 @@ dfn window_present(win: Window) -> Bool:
         win.max_quads = frame_quad_count(win.frame)
     if glyph_lane_count(win.lane) > win.max_glyphs:
         win.max_glyphs = glyph_lane_count(win.lane)
+    // Frame image lane (CeramicUI image nodes) wins over the
+    // direct window_image lane when present this frame.
+    if win.frame.img_count > 0:
+        win.image_lane = win.frame.img_inst
+        win.image_count = win.frame.img_count
+        win.image_pixels = win.frame.img_pixels
+        win.image_w = win.frame.img_w
+        win.image_h = win.frame.img_h
+        win.image_version = win.frame.img_version + 1000000
     return _window_present_impl(win)
 
 dfn window_atlas_summary(win: Window) -> Str:
